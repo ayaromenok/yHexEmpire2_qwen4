@@ -1,0 +1,67 @@
+# Unit roster.
+#
+# Each entry:
+#   name     - display name
+#   glyph    - single character drawn on the hex
+#   cost     - production hammers
+#   move     - movement points per turn
+#   hp       - hit points
+#   attack   - melee strength (0 for civilians)
+#   vision   - hexes revealed around the unit
+#   requires - technology ids that must be researched first
+#   desc     - inspector blurb
+
+scout:
+  name: Scout
+  glyph: "O"
+  cost: 20
+  move: 4
+  hp: 40
+  attack: 3
+  vision: 4
+  requires: []
+  desc: Fast explorer
+
+warrior:
+  name: Warrior
+  glyph: "W"
+  cost: 32
+  move: 3
+  hp: 80
+  attack: 10
+  vision: 2
+  requires: []
+  desc: Basic melee unit
+
+settler:
+  name: Settler
+  glyph: "S"
+  cost: 40
+  move: 2
+  hp: 60
+  attack: 0
+  vision: 2
+  requires: []
+  desc: Founds a new city
+
+spearman:
+  name: Spearman
+  glyph: "X"
+  cost: 48
+  move: 2
+  hp: 100
+  attack: 15
+  vision: 2
+  requires: [bronze_working]
+  desc: Strong melee unit
+
+crossbowman:
+  name: Crossbowman
+  glyph: "C"
+  cost: 70
+  move: 2
+  hp: 110
+  attack: 21
+  vision: 3
+  requires: [machining]
+  desc: Elite ranged unit

@@ -8,8 +8,8 @@ signal state_changed
 signal turn_started(player_id: int)
 signal game_finished(winner_id: int)
 
-const MAP_RADIUS := 11
-const MAX_TURNS := 150 ## After this the highest score wins (points victory).
+const MAP_RADIUS := 11 ## Fallback; the real value comes from assets/game.yaml.
+const MAX_TURNS := 150 ## Fallback for the points-victory deadline.
 
 var rng := RandomNumberGenerator.new()
 var tiles: Dictionary = {} ## Vector3i -> Tile
@@ -23,15 +23,13 @@ var finished := false
 var winner_id := -1
 
 var _next_id := 1
-var _city_names := [
-	"Aurora", "Babylon", "Cascadia", "Delphi", "Eos", "Fjordheim", "Golan", "Helios",
-	"Ithaca", "Kyoto", "Lumina", "Myra", "Nostria", "Ostmark", "Pyrrhus", "Quessa",
-]
 
 
 # ---------------------------------------------------------------- setup ----
 
-func new_game(player_count := 2, seed_value := -1, radius := MAP_RADIUS) -> void:
+func new_game(player_count := 2, seed_value := -1, radius := 0) -> void:
+	GameData.ensure_loaded()
+	radius = radius if radius > 0 else GameData.rule_int("map_radius", MAP_RADIUS)
 	tiles.clear()
 	units.clear()
 	cities.clear()
@@ -48,7 +46,6 @@ func new_game(player_count := 2, seed_value := -1, radius := MAP_RADIUS) -> void
 		var p := Player.new()
 		p.id = i
 		p.display_name = "Player" if i == 0 else "Rival %d" % i
-		p.color = GameData.PLAYER_COLORS[i % GameData.PLAYER_COLORS.size()]
 		p.is_ai = i != 0
 		p.gold = 10
 		players.append(p)
@@ -77,29 +74,37 @@ func _generate_map(radius: int) -> void:
 		e -= (1.0 - clampf(edge * 3.0, 0.0, 1.0)) * 0.45
 		var m := moist.get_noise_2d(px.x, px.y) * 0.5 + 0.5
 		if e < 0.30:
-			t.terrain = GameData.Terrain.WATER
+			t.terrain = "water"
 		elif e < 0.36:
-			t.terrain = GameData.Terrain.COAST
+			t.terrain = "coast"
 		elif e > 0.80:
-			t.terrain = GameData.Terrain.MOUNTAIN
+			t.terrain = "mountain"
 		elif e > 0.68:
-			t.terrain = GameData.Terrain.HILLS
+			t.terrain = "hills"
 		elif m > 0.56:
-			t.terrain = GameData.Terrain.FOREST
+			t.terrain = "forest"
 		elif m > 0.42:
-			t.terrain = GameData.Terrain.GRASS
+			t.terrain = "grass"
 		else:
-			t.terrain = GameData.Terrain.PLAINS
+			t.terrain = "plains"
 		tiles[c] = t
 
 	for c in tiles.keys():
 		var t: Tile = tiles[c]
 		if rng.randf() > 0.16:
 			continue
-		for res_name in GameData.RESOURCES.keys():
-			if GameData.RESOURCE_TERRAIN[res_name] == t.terrain:
-				if rng.randf() < 0.35:
-					t.resource = res_name
+		# Heavier resources are rarer: pick by weight among those that fit.
+		var candidates: Array = GameData.resources_on(t.terrain)
+		if candidates.is_empty():
+			continue
+		var total := 0
+		for id in candidates:
+			total += maxi(1, int(GameData.resource_entry(id).get("weight", 1)))
+		var roll := rng.randf() * float(total)
+		for id in candidates:
+			roll -= maxi(1, int(GameData.resource_entry(id).get("weight", 1)))
+			if roll <= 0.0:
+				t.resource = id
 				break
 
 
@@ -120,7 +125,7 @@ func _place_empires() -> void:
 		if capital == null:
 			_log("%s could not find a home hex." % p.display_name)
 			continue
-		for type in [GameData.UnitType.SETTLER, GameData.UnitType.SCOUT, GameData.UnitType.WARRIOR, GameData.UnitType.WARRIOR]:
+		for type in GameData.starting_units:
 			if _spawn_unit_at(starts[i], type, p.id) == null:
 				_log("%s has no room to deploy a %s." % [p.display_name, GameData.unit_name(type)])
 		_log("%s settles %s." % [p.display_name, capital.city_name])
@@ -411,7 +416,7 @@ func _capture_city(city: City, new_owner: int) -> void:
 	city.hp = maxi(1, city.max_hp / 2)
 	city.population = maxi(1, city.population - 1)
 	city.production = 0
-	city.building = -1
+	city.building = ""
 	_recompute_borders()
 	_log("%s captures %s!" % [player(new_owner).display_name, city.city_name])
 
@@ -420,7 +425,7 @@ func _capture_city(city: City, new_owner: int) -> void:
 
 func found_city(unit: Unit) -> Dictionary:
 	var out := {"ok": false, "text": ""}
-	if unit.type != GameData.UnitType.SETTLER:
+	if not unit.is_settler():
 		out["text"] = "Only a settler can found a city."
 		return out
 	if not _city_spot_valid(unit.coord, unit.owner_id, 3):
@@ -453,8 +458,7 @@ func _found_city_at(c: Vector3i, owner_id: int, city_name: String) -> City:
 	city.coord = c
 	city.owner_id = owner_id
 	city.city_name = city_name
-	city.hp = GameData.CITY_MAX_HP
-	city.max_hp = GameData.CITY_MAX_HP
+	city.setup()
 	city.population = 1
 	city.founded_turn = turn
 	cities.append(city)
@@ -463,10 +467,15 @@ func _found_city_at(c: Vector3i, owner_id: int, city_name: String) -> City:
 
 
 func _next_city_name(owner_id: int) -> String:
-	var idx := cities_of(owner_id).size()
-	if idx < _city_names.size():
-		return _city_names[idx]
-	return "City %d" % (idx + 1)
+	return GameData.next_city_name(cities_of(owner_id).size())
+
+
+func work_radius() -> int:
+	return GameData.rule_int("city_work_radius", 2)
+
+
+func work_slots() -> int:
+	return GameData.rule_int("city_work_slots", 3)
 
 
 func _city_spot_valid(c: Vector3i, _owner_id: int, min_dist: int) -> bool:
@@ -484,7 +493,7 @@ func _recompute_borders() -> void:
 	for c in tiles.keys():
 		tiles[c].owner_id = -1
 	for city in cities:
-		for c in HexUtil.area(city.coord, GameData.CITY_WORK_RADIUS):
+		for c in HexUtil.area(city.coord, work_radius()):
 			if tiles.has(c) and tiles[c].owner_id == -1:
 				tiles[c].owner_id = city.owner_id
 
@@ -493,28 +502,44 @@ func _recompute_borders() -> void:
 func city_work_tiles(city: City) -> Array:
 	var out: Array = [tiles[city.coord]]
 	var candidates: Array = []
-	for c in HexUtil.area(city.coord, GameData.CITY_WORK_RADIUS):
+	for c in HexUtil.area(city.coord, work_radius()):
 		if c == city.coord or not tiles.has(c):
 			continue
 		var t: Tile = tiles[c]
 		if city_at(c) != null:
 			continue
-		if t.is_water() and t.terrain != GameData.Terrain.COAST:
+		if t.is_water() and t.terrain != "coast":
 			continue
 		if t.owner_id != -1 and t.owner_id != city.owner_id:
 			continue
 		candidates.append(t)
 	candidates.sort_custom(func(a, b): return _yield_value(b) > _yield_value(a))
 	for t in candidates:
-		if out.size() >= GameData.CITY_WORK_SLOTS + 1:
+		if out.size() >= work_slots() + 1:
 			break
 		out.append(t)
 	return out
 
 
-func _yield_value(t: Tile) -> int:
-	var y := t.yields()
+func _yield_value(t: Tile, player_id: int = -1) -> int:
+	var y := tile_yields(t, player_id)
 	return int(y[0]) + int(y[1]) + int(y[2])
+
+
+## Tile yields with the owning player's technology bonuses applied.
+func tile_yields(t: Tile, player_id: int = -1) -> Array:
+	var base := t.yields()
+	if player_id < 0:
+		var owner := city_at(t.coord)
+		player_id = owner.owner_id if owner != null else -1
+	if player_id < 0:
+		return base
+	var bonus: Dictionary = player(player_id).tech_bonus()
+	var out := [int(base[0]), int(base[1]), int(base[2])]
+	for i in 3:
+		var key := "%s|%s" % [t.terrain, ["food", "production", "gold"][i]]
+		out[i] += int(bonus.get(key, 0))
+	return out
 
 
 func city_income(city: City) -> Dictionary:
@@ -522,30 +547,41 @@ func city_income(city: City) -> Dictionary:
 	var prod := 0
 	var gold := 0
 	for t in city_work_tiles(city):
-		var y: Array = t.yields()
+		var y: Array = tile_yields(t, city.owner_id)
 		food += int(y[0])
 		prod += int(y[1])
 		gold += int(y[2])
-	# Every city trades a little on its own.
-	food += 1
-	prod += 1
-	gold += 1 + city.population
-	return {"food": food, "production": prod, "gold": gold}
+	# Every city trades, digs and studies a little on its own.
+	food += GameData.rule_int("city_base_food", 1)
+	prod += GameData.rule_int("city_base_production", 1)
+	gold += GameData.rule_int("city_base_gold", 1) + city.population
+	return {"food": food, "production": prod, "gold": gold, "science": city_science(city)}
+
+
+## Research points a city banks each turn.
+func city_science(city: City) -> int:
+	return GameData.rule_int("city_science", 2) + city.population
+
+
+
 
 
 func _produce_city(city: City) -> void:
 	var income := city_income(city)
 	player(city.owner_id).gold += int(income["gold"])
 	city.food += int(income["food"])
-	var need := GameData.CITY_FOOD_PER_POP + city.population * 4
+	var need := GameData.rule_int("city_food_per_pop", 12) + city.population * 4
 	if city.food >= need:
 		city.food -= need
 		city.population += 1
 		_log("%s grows to size %d." % [city.city_name, city.population])
 	city.production += int(income["production"])
-	if city.building < 0:
+	if city.building == "":
 		# Idle hammers are banked, but capped so the number stays meaningful.
 		city.production = mini(city.production, 3 * _max_unit_cost())
+		return
+	if not GameData.unit_available(city.building, player(city.owner_id).researched):
+		city.building = ""
 		return
 	var cost := GameData.unit_cost(city.building)
 	if city.production >= cost:
@@ -553,13 +589,13 @@ func _produce_city(city: City) -> void:
 		var u := _spawn_unit_at(city.coord, city.building, city.owner_id)
 		if u != null:
 			_log("%s finishes a %s." % [city.city_name, u.name()])
-			city.building = -1
+			city.building = ""
 		else:
 			city.production = cost
 
 
 ## Places a new unit on the hex or a free neighbour.
-func _spawn_unit_at(c: Vector3i, type: int, owner_id: int) -> Unit:
+func _spawn_unit_at(c: Vector3i, type: String, owner_id: int) -> Unit:
 	var target := c
 	if unit_at(target) != null or city_at(target) != null:
 		target = Vector3i.ZERO
@@ -580,26 +616,29 @@ func _spawn_unit_at(c: Vector3i, type: int, owner_id: int) -> Unit:
 	u.type = type
 	u.owner_id = owner_id
 	u.coord = target
-	u.max_hp = int(GameData.UNITS[type]["hp"])
+	u.max_hp = int(GameData.unit_entry(type).get("hp", 50))
 	u.hp = u.max_hp
-	u.max_moves = int(GameData.UNITS[type]["move"])
+	u.max_moves = int(GameData.unit_entry(type).get("move", 2))
 	u.moves_left = u.max_moves
 	units.append(u)
 	return u
 
 
-func set_production(city: City, type: int) -> Dictionary:
+func set_production(city: City, type: String) -> Dictionary:
 	if city.owner_id != current_player:
 		return {"ok": false, "text": "Not your turn."}
+	if not GameData.unit_available(type, player(city.owner_id).researched):
+		return {"ok": false, "text": "%s needs %s." % [GameData.unit_name(type), _missing_tech(type)]}
 	city.building = type
 	return {"ok": true, "text": "%s is training a %s." % [city.city_name, GameData.unit_name(type)]}
 
 
-func can_buy(city: City, type: int) -> bool:
-	return player(city.owner_id).gold >= GameData.unit_cost(type) * 2
+func can_buy(city: City, type: String) -> bool:
+	return player(city.owner_id).gold >= GameData.unit_cost(type) * 2 \
+		and GameData.unit_available(type, player(city.owner_id).researched)
 
 
-func buy_unit(city: City, type: int) -> Dictionary:
+func buy_unit(city: City, type: String) -> Dictionary:
 	var price := GameData.unit_cost(type) * 2
 	if not can_buy(city, type):
 		return {"ok": false, "text": "Not enough gold."}
@@ -623,7 +662,7 @@ func end_turn() -> void:
 	current_player = (current_player + 1) % players.size()
 	if current_player == 0:
 		turn += 1
-		if turn > MAX_TURNS:
+		if turn > max_turns():
 			_varictory_on_points()
 			return
 	refresh_visibility()
@@ -635,14 +674,19 @@ func _produce_for(player_id: int) -> void:
 		_produce_city(c)
 
 
+func max_turns() -> int:
+	return GameData.rule_int("max_turns", MAX_TURNS)
+
+
 func _max_unit_cost() -> int:
 	var worst := 0
-	for type in GameData.UNITS.keys():
-		worst = maxi(worst, int(GameData.UNITS[type]["cost"]))
+	for type in GameData.units.keys():
+		worst = maxi(worst, GameData.unit_cost(type))
 	return worst
 
 
 func _start_turn(player_id: int) -> void:
+	_bank_science(player_id)
 	for u in units_of(player_id):
 		u.refresh_turn()
 		# Units mend faster inside their own borders or on a friendly city.
@@ -691,6 +735,67 @@ func _varictory_on_points() -> void:
 	state_changed.emit()
 
 
+# ------------------------------------------------------------- research ----
+
+## Adds every city's science to the player's bank and completes techs.
+func _bank_science(player_id: int) -> void:
+	var p := player(player_id)
+	for c in cities_of(player_id):
+		p.science += city_science(c)
+	while p.current_tech != "" and p.science >= GameData.tech_cost(p.current_tech):
+		p.science -= GameData.tech_cost(p.current_tech)
+		_finish_tech(p, p.current_tech)
+
+
+func _finish_tech(p: Player, tech_id: String) -> void:
+	p.researched.append(tech_id)
+	p.current_tech = ""
+	p._bonus = {}
+	var unlocks := GameData.tech_unlocked_units(tech_id)
+	var text := "%s researches %s." % [p.display_name, GameData.tech_name(tech_id)]
+	if not unlocks.is_empty():
+		var names: Array[String] = []
+		for u in unlocks:
+			names.append(GameData.unit_name(u))
+		text += " Unlocked: %s." % ", ".join(names)
+	_log(text)
+
+
+## Starts researching `tech_id` for `player_id`.
+func research(player_id: int, tech_id: String) -> Dictionary:
+	var p := player(player_id)
+	if p == null:
+		return {"ok": false, "text": "No such empire."}
+	if p.knows_tech(tech_id):
+		return {"ok": false, "text": "%s is already known." % GameData.tech_name(tech_id)}
+	if not GameData.tech_available(tech_id, p.researched):
+		return {"ok": false, "text": "%s is not available yet." % GameData.tech_name(tech_id)}
+	p.current_tech = tech_id
+	if player_id == current_player:
+		state_changed.emit()
+	return {"ok": true, "text": "%s now studies %s (%d science)." % [p.display_name, GameData.tech_name(tech_id), GameData.tech_cost(tech_id)]}
+
+
+## Research progress of a player as {current, cost, name}.
+func research_progress(player_id: int) -> Dictionary:
+	var p := player(player_id)
+	if p.current_tech == "":
+		return {"current": p.science, "cost": 0, "name": "nothing"}
+	return {
+		"current": p.science,
+		"cost": GameData.tech_cost(p.current_tech),
+		"name": GameData.tech_name(p.current_tech),
+	}
+
+
+## First unmet prerequisite of a unit, or "" when the unit is available.
+func _missing_tech(unit_id: String) -> String:
+	for req in GameData.unit_entry(unit_id).get("requires", []):
+		if not player(current_player).knows_tech(req):
+			return GameData.tech_name(req)
+	return ""
+
+
 # -------------------------------------------------------------------- AI ----
 
 func ai_take_turn() -> int:
@@ -698,10 +803,16 @@ func ai_take_turn() -> int:
 	if not is_ai_turn():
 		return 0
 	var actions := 0
+	var p := player(pid)
+	if p.current_tech == "" and not GameData.researchable_ids(p.researched).is_empty():
+		research(pid, GameData.researchable_ids(p.researched)[0])
+		actions += 1
 	for c in cities_of(pid):
-		if c.building < 0:
-			c.building = _ai_choose_build(c)
-			actions += 1
+		if c.building == "":
+			var pick := _ai_choose_build(c)
+			if pick != "":
+				c.building = pick
+				actions += 1
 	for u in units_of(pid).duplicate():
 		if not u.is_alive():
 			continue
@@ -719,7 +830,10 @@ func _ai_spend_gold(pid: int) -> int:
 	for c in cities_of(pid):
 		if p.gold < 250 or units_of(pid).size() >= AI_UNIT_CAP:
 			break
-		var res := buy_unit(c, GameData.UnitType.WARRIOR if rng.randf() < 0.75 else GameData.UnitType.SPEARMAN)
+		var pick := "warrior" if rng.randf() < 0.75 else "spearman"
+		if not GameData.unit_available(pick, player(pid).researched):
+			pick = "warrior"
+		var res := buy_unit(c, pick)
 		if res["ok"]:
 			spent += 1
 	return spent
@@ -729,30 +843,28 @@ const AI_UNIT_CAP := 12
 const AI_CITY_CAP := 6
 
 
-func _ai_choose_build(city: City) -> int:
+func _ai_choose_build(city: City) -> String:
 	var my_units := units_of(city.owner_id)
 	var settlers := 0
 	for u in my_units:
-		if u.type == GameData.UnitType.SETTLER:
+		if u.is_settler():
 			settlers += 1
 	if cities_of(city.owner_id).size() < 3 and settlers < 2:
-		return GameData.UnitType.SETTLER
+		return "settler"
 	if my_units.size() >= AI_UNIT_CAP:
 		# Keep the hammer banked instead of stacking the world with spears.
-		return GameData.UnitType.SETTLER if cities_of(city.owner_id).size() < AI_CITY_CAP and settlers == 0 else -1
+		return "settler" if cities_of(city.owner_id).size() < AI_CITY_CAP and settlers == 0 else ""
 	if my_units.size() < 4:
-		return GameData.UnitType.WARRIOR if rng.randf() < 0.7 else GameData.UnitType.SCOUT
-	return GameData.UnitType.SPEARMAN if rng.randf() < 0.4 else GameData.UnitType.WARRIOR
+		return "warrior" if rng.randf() < 0.7 else "scout"
+	return "spearman" if (rng.randf() < 0.4 and GameData.unit_available("spearman", player(city.owner_id).researched)) else "warrior"
 
 
 func _ai_unit_action(unit: Unit) -> int:
-	match unit.type:
-		GameData.UnitType.SETTLER:
-			return _ai_settler(unit)
-		GameData.UnitType.SCOUT:
-			return _ai_scout(unit)
-		_:
-			return _ai_military(unit)
+	if unit.is_settler():
+		return _ai_settler(unit)
+	if unit.type == "scout":
+		return _ai_scout(unit)
+	return _ai_military(unit)
 
 
 func _ai_settler(unit: Unit) -> int:

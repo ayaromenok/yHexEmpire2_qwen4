@@ -1,0 +1,60 @@
+# Global rules and presentation constants for yHexEmpire.
+
+meta:
+  name: yHexEmpire_Qwen4
+  version: 2
+  description: Turn-based 4X on a hex map stored in cube coordinates.
+
+rules:
+  map_radius: 11        # hexes from the centre to the map edge
+  max_turns: 150        # after this the highest score wins
+  city_max_hp: 120
+  city_work_radius: 2   # hexes a city claims
+  city_work_slots: 3    # neighbours a city works besides its own hex
+  city_food_per_pop: 12
+  city_base_food: 1     # yields every city adds on its own
+  city_base_production: 1
+  city_base_gold: 1
+  city_science: 2       # science a city banks per turn, plus its population
+  vision_unexplored: 1
+  capture_hp_fraction: 0.5
+
+# Build menu order in the city panel.
+build_order:
+  - scout
+  - warrior
+  - settler
+  - spearman
+  - crossbowman
+
+# One colour per empire, [r, g, b].
+player_colors:
+  - [0.25, 0.60, 1.00]
+  - [0.95, 0.35, 0.30]
+  - [0.40, 0.85, 0.50]
+  - [0.95, 0.80, 0.25]
+
+city_names:
+  - Aurora
+  - Babylon
+  - Cascadia
+  - Delphi
+  - Eos
+  - Fjordheim
+  - Golan
+  - Helios
+  - Ithaca
+  - Kyoto
+  - Lumina
+  - Myra
+  - Nostria
+  - Ostmark
+  - Pyrrhus
+  - Quessa
+
+# Starting empire: three units on the home hex plus the capital.
+starting_units:
+  - settler
+  - scout
+  - warrior
+  - warrior

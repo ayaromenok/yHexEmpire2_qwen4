@@ -12,6 +12,7 @@ var hover_tile: Vector3i = Vector3i.ZERO
 var reach: Dictionary = {}
 var show_yields := false
 var show_grid := true
+var show_research := false
 var _dragging := false
 var _last_mouse := Vector2.ZERO
 var _ui_built := false
@@ -19,6 +20,7 @@ var _ui_built := false
 
 func _ready() -> void:
 	randomize()
+	GameData.ensure_loaded()
 	camera = Camera2D.new()
 	add_child(camera)
 	camera.zoom = Vector2(1.35, 1.35)
@@ -29,7 +31,7 @@ func _ready() -> void:
 
 func _new_game(seed_value: int) -> void:
 	game = Game.new()
-	game.new_game(2, seed_value, Game.MAP_RADIUS)
+	game.new_game(2, seed_value)
 	selected_unit = null
 	selected_city = null
 	selected_tile = Vector3i.ZERO
@@ -97,6 +99,8 @@ func _handle_key(event: InputEventKey) -> void:
 			_clear_selection()
 		KEY_N:
 			_new_game(randi())
+		KEY_T:
+			_toggle_research()
 	if pan != Vector2.ZERO:
 		camera.position += pan / camera.zoom
 	queue_redraw()
@@ -187,7 +191,7 @@ func _end_turn() -> void:
 
 
 func _found_city() -> void:
-	if selected_unit == null or selected_unit.type != GameData.UnitType.SETTLER:
+	if selected_unit == null or not selected_unit.is_settler():
 		return
 	var res := game.found_city(selected_unit)
 	_message(res.get("text", ""))
@@ -210,6 +214,8 @@ var message_label: Label = null
 var log_label: Label = null
 var action_bar: HBoxContainer = null
 var build_box: VBoxContainer = null
+var research_box: PanelContainer = null
+var research_label: Label = null
 var end_turn_button: Button = null
 
 
@@ -220,15 +226,17 @@ func _build_ui() -> void:
 
 	top_panel = PanelContainer.new()
 	layer.add_child(top_panel)
-	_anchor(top_panel, Control.PRESET_TOP_LEFT, 620.0, 100.0)
+	_anchor(top_panel, Control.PRESET_TOP_LEFT, 640.0, 124.0)
 	var top_v := VBoxContainer.new()
 	top_panel.add_child(top_v)
 	status_label = _label(top_v, 20)
 	status_label.add_theme_color_override("font_color", Color(0.95, 0.95, 1.0))
 	message_label = _label(top_v, 15)
 	message_label.add_theme_color_override("font_color", Color(1.0, 0.9, 0.5))
+	research_label = _label(top_v, 15)
+	research_label.add_theme_color_override("font_color", Color(0.6, 0.9, 1.0))
 	var hint := _label(top_v, 13)
-	hint.text = "Click a unit, then a hex to move. WASD pan, wheel zoom, F found city, Space end turn."
+	hint.text = "Click a unit then a hex to move. WASD pan, wheel zoom, F found city, T techs, Space end turn."
 	hint.add_theme_color_override("font_color", Color(0.7, 0.75, 0.85))
 
 	var info_panel := PanelContainer.new()
@@ -262,6 +270,12 @@ func _build_ui() -> void:
 	yield_button.button_pressed = show_yields
 	yield_button.toggled.connect(_on_toggle_yields)
 	action_bar.add_child(yield_button)
+	var tech_button := Button.new()
+	tech_button.text = "Techs  [T]"
+	tech_button.toggle_mode = true
+	tech_button.button_pressed = show_research
+	tech_button.toggled.connect(_on_toggle_research_button)
+	action_bar.add_child(tech_button)
 	var grid_button := Button.new()
 	grid_button.text = "Grid  [G]"
 	grid_button.toggle_mode = true
@@ -272,6 +286,11 @@ func _build_ui() -> void:
 	build_box = VBoxContainer.new()
 	layer.add_child(build_box)
 	_anchor(build_box, Control.PRESET_BOTTOM_LEFT, 340.0, 210.0)
+
+	research_box = PanelContainer.new()
+	layer.add_child(research_box)
+	_anchor(research_box, Control.PRESET_BOTTOM_RIGHT, 380.0, 320.0)
+	research_box.visible = false
 
 	_ui_built = true
 	game.log_message.connect(_message)
@@ -299,6 +318,11 @@ func _anchor(c: Control, preset: int, width: float, height: float) -> void:
 			c.offset_top = -height
 			c.offset_right = 12.0 + width
 			c.offset_bottom = -12.0
+		Control.PRESET_BOTTOM_RIGHT:
+			c.offset_left = -width
+			c.offset_top = -height
+			c.offset_right = -12.0
+			c.offset_bottom = -12.0
 
 
 func _label(parent: Control, size: int) -> Label:
@@ -312,6 +336,7 @@ func _update_hud() -> void:
 	if game == null or not _ui_built:
 		return
 	var p := game.player(0)
+	var progress := game.research_progress(0)
 	var status := "Turn %d   |   %s   |   Gold %d   |   Score %d" % [
 		game.turn, p.display_name, p.gold, game.score(0),
 	]
@@ -321,7 +346,11 @@ func _update_hud() -> void:
 		status = "GAME OVER - %s" % (game.player(game.winner_id).display_name if game.winner_id >= 0 else "Nobody")
 		status_label.text = status
 	if cur != null:
-		status_label.add_theme_color_override("font_color", cur.color)
+		status_label.add_theme_color_override("font_color", GameData.color_for(game.current_player))
+	var tech := "Research: nothing queued"
+	if progress["cost"] > 0:
+		tech = "Research: %s (%d/%d)" % [progress["name"], progress["current"], progress["cost"]]
+	research_label.text = tech
 
 	var lines: Array[String] = []
 	if selected_unit != null:
@@ -329,19 +358,23 @@ func _update_hud() -> void:
 			selected_unit.name(), selected_unit.hp, selected_unit.max_hp,
 			selected_unit.moves_left, selected_unit.max_moves,
 		])
-		lines.append(str(selected_unit.stats()["desc"]))
+		lines.append(str(selected_unit.stats().get("desc", "")))
 	if selected_city != null:
 		var income := game.city_income(selected_city)
 		lines.append("=== %s (size %d, hp %d/%d) ===" % [
 			selected_city.city_name, selected_city.population, selected_city.hp, selected_city.max_hp,
 		])
-		lines.append("Income: +%d food, +%d prod, +%d gold" % [income["food"], income["production"], income["gold"]])
-		lines.append("Building: %s" % (GameData.unit_name(selected_city.building) if selected_city.building >= 0 else "nothing"))
-		lines.append("Progress: %d / %d" % [selected_city.production, GameData.unit_cost(selected_city.building) if selected_city.building >= 0 else 0])
+		lines.append("Income: +%d food, +%d prod, +%d gold, +%d science" % [
+			income["food"], income["production"], income["gold"], income["science"]])
+		lines.append("Building: %s" % (GameData.unit_name(selected_city.building) if selected_city.building != "" else "nothing"))
+		lines.append("Progress: %d / %d" % [
+			selected_city.production,
+			GameData.unit_cost(selected_city.building) if selected_city.building != "" else 0,
+		])
 	var t: Tile = game.tile_at(selected_tile)
 	if t != null and p.is_explored(selected_tile):
 		lines.append("--- %s %s ---" % [t.terrain_name(), ("(%s)" % t.resource) if t.resource != "" else ""])
-		lines.append("Yields: %s" % t.yield_text())
+		lines.append("Yields: %s" % _yield_text_for(t))
 		lines.append("Cube: (%d, %d, %d)" % [t.coord.x, t.coord.y, t.coord.z])
 		var vis := p.visibility(t.coord)
 		lines.append("Fog: %s" % ["seen", "explored", "visible"][vis])
@@ -354,6 +387,7 @@ func _update_hud() -> void:
 	log_label.text = "\n".join(log_lines)
 
 	_update_build_buttons()
+	_update_research_box()
 	end_turn_button.disabled = game.finished or game.current_player != 0
 
 
@@ -367,15 +401,17 @@ func _update_build_buttons() -> void:
 	var row := HBoxContainer.new()
 	build_box.add_child(row)
 	var my_turn := game.current_player == 0
-	for type in GameData.BUILD_ORDER:
+	for type in GameData.build_order:
 		var col := VBoxContainer.new()
 		row.add_child(col)
 		var cost := GameData.unit_cost(type)
 		var gold := cost * 2
+		var unlocked: bool = GameData.unit_available(type, game.player(0).researched)
 		var train := Button.new()
-		train.text = "%s\n%d prod" % [GameData.unit_name(type), cost]
-		train.tooltip_text = str(GameData.UNITS[type]["desc"])
-		train.disabled = not my_turn
+		train.text = "%s\n%d prod" % [GameData.unit_name(type), cost] if unlocked \
+				else "%s\nneeds %s" % [GameData.unit_name(type), game_missing_tech(type)]
+		train.tooltip_text = str(GameData.unit_entry(type).get("desc", ""))
+		train.disabled = not my_turn or not unlocked
 		train.pressed.connect(_on_train.bind(type))
 		col.add_child(train)
 		var buy := Button.new()
@@ -389,7 +425,83 @@ func _update_build_buttons() -> void:
 	build_box.add_child(cancel)
 
 
-func _on_train(type: int) -> void:
+func _yield_text_for(t: Tile) -> String:
+	var y: Array = game.tile_yields(t, 0)
+	var parts: Array[String] = []
+	for i in 3:
+		if int(y[i]) > 0:
+			parts.append("%d%s" % [int(y[i]), ["F", "P", "G"][i]])
+	return " + ".join(parts) if not parts.is_empty() else "none"
+
+
+func game_missing_tech(unit_id: String) -> String:
+	for req in GameData.unit_entry(unit_id).get("requires", []):
+		if not game.player(0).knows_tech(req):
+			return GameData.tech_name(req)
+	return "?"
+
+
+func _toggle_research() -> void:
+	show_research = not show_research
+	if research_box != null:
+		research_box.visible = show_research
+	_update_research_box()
+
+
+func _on_toggle_research_button(on: bool) -> void:
+	show_research = on
+	if research_box != null:
+		research_box.visible = on
+	_update_research_box()
+
+
+func _update_research_box() -> void:
+	if research_box == null or not research_box.visible:
+		return
+	for child in research_box.get_children():
+		research_box.remove_child(child)
+		child.queue_free()
+	var box := VBoxContainer.new()
+	research_box.add_child(box)
+	var title := _label(box, 17)
+	var p := game.player(0)
+	title.text = "Technology (%d banked)" % p.science
+	for id in p.researched:
+		var done := _label(box, 14)
+		done.text = "  [x] %s" % GameData.tech_name(id)
+		done.add_theme_color_override("font_color", Color(0.55, 0.85, 0.6))
+	for id in GameData.researchable_ids(p.researched):
+		var b := Button.new()
+		var unlocks := GameData.tech_unlocked_units(id)
+		var names: Array[String] = []
+		for u in unlocks:
+			names.append(GameData.unit_name(u))
+		b.text = "%s - %d sci%s" % [GameData.tech_name(id), GameData.tech_cost(id),
+			("" if names.is_empty() else ", unlocks " + ", ".join(names))]
+		b.tooltip_text = _tech_bonus_text(id)
+		b.pressed.connect(_on_research.bind(id))
+		box.add_child(b)
+	var close := Button.new()
+	close.text = "Close"
+	close.pressed.connect(_toggle_research)
+	box.add_child(close)
+
+
+func _tech_bonus_text(tech_id: String) -> String:
+	var parts: Array[String] = []
+	for bonus in GameData.tech_bonuses(tech_id):
+		var entry: Dictionary = bonus if bonus is Dictionary else {}
+		parts.append("+%d %s on %s" % [int(entry.get("amount", 0)), entry.get("yield", ""), GameData.terrain_name(str(entry.get("terrain", "")))])
+	return "\n".join(parts) if not parts.is_empty() else "No yield bonus"
+
+
+func _on_research(tech_id: String) -> void:
+	var res := game.research(0, tech_id)
+	_message(res.get("text", ""))
+	_update_hud()
+
+
+func _on_train(type: String) -> void:
 	if selected_city == null:
 		return
 	var res := game.set_production(selected_city, type)
@@ -408,7 +520,7 @@ func _on_toggle_grid(on: bool) -> void:
 	queue_redraw()
 
 
-func _on_buy(type: int) -> void:
+func _on_buy(type: String) -> void:
 	if selected_city == null:
 		return
 	var res := game.buy_unit(selected_city, type)
@@ -438,7 +550,7 @@ func _draw() -> void:
 			draw_polyline(fog_pts, Color(0.16, 0.18, 0.24), 1.0)
 			continue
 		var explored := vis == GameData.Vis.EXPLORED
-		var fill: Color = GameData.TERRAIN_COLORS[tile.terrain]
+		var fill: Color = GameData.terrain_color(tile.terrain)
 		if explored:
 			fill = fill.darkened(0.45)
 		draw_polygon(HexUtil.polygon_points(center, size - 0.8), PackedColorArray([fill]))
@@ -449,7 +561,7 @@ func _draw() -> void:
 		if tile.owner_id >= 0:
 			var border := HexUtil.polygon_points(center, size - 2.5)
 			border.append(border[0])
-			draw_polyline(border, GameData.PLAYER_COLORS[tile.owner_id % GameData.PLAYER_COLORS.size()], 2.5)
+			draw_polyline(border, GameData.color_for(tile.owner_id), 2.5)
 		if show_yields and not explored:
 			_draw_centered(center + Vector2(0, size * 0.55), tile.yield_text(), 11, Color(1, 1, 1, 0.85))
 		if tile.resource != "" and not explored:
@@ -484,7 +596,7 @@ func _draw() -> void:
 
 func _draw_city(city: City, local: Player) -> void:
 	var center := city.center()
-	var color: Color = GameData.PLAYER_COLORS[city.owner_id % GameData.PLAYER_COLORS.size()]
+	var color: Color = GameData.color_for(city.owner_id)
 	if not local.is_explored(city.coord):
 		color = Color(0.3, 0.3, 0.3)
 	draw_circle(center, HexUtil.HEX_SIZE * 0.46, color)
@@ -495,7 +607,7 @@ func _draw_city(city: City, local: Player) -> void:
 
 func _draw_unit(unit: Unit, local: Player) -> void:
 	var center := unit.center()
-	var color: Color = GameData.PLAYER_COLORS[unit.owner_id % GameData.PLAYER_COLORS.size()]
+	var color: Color = GameData.color_for(unit.owner_id)
 	var selected := selected_unit != null and selected_unit.id == unit.id
 	draw_circle(center, HexUtil.HEX_SIZE * 0.26, color.darkened(0.55))
 	draw_arc(center, HexUtil.HEX_SIZE * 0.26, 0, TAU, 20, color, 3.0)

@@ -1,0 +1,69 @@
+# Technology tree. Cities bank science each turn; a tech may unlock a unit or
+# improve a terrain yield everywhere the empire plays.
+#
+# Each entry:
+#   name    - display name
+#   cost    - science needed
+#   requires- technology ids that must be researched first
+#   unlocks - unit ids this tech makes buildable
+#   bonus   - list of {terrain, yield, amount} yield improvements
+
+pottery:
+  name: Pottery
+  cost: 24
+  requires: []
+  unlocks: []
+  bonus:
+    - terrain: grass
+      yield: food
+      amount: 1
+
+irrigation:
+  name: Irrigation
+  cost: 40
+  requires: [pottery]
+  unlocks: []
+  bonus:
+    - terrain: plains
+      yield: food
+      amount: 1
+
+bronze_working:
+  name: Bronze Working
+  cost: 55
+  requires: [pottery]
+  unlocks: [spearman]
+  bonus:
+    - terrain: hills
+      yield: production
+      amount: 1
+
+writing:
+  name: Writing
+  cost: 70
+  requires: [pottery]
+  unlocks: []
+  bonus:
+    - terrain: forest
+      yield: production
+      amount: 1
+
+machining:
+  name: Machining
+  cost: 120
+  requires: [bronze_working, writing]
+  unlocks: [crossbowman]
+  bonus:
+    - terrain: mountain
+      yield: production
+      amount: 2
+
+guilds:
+  name: Guilds
+  cost: 100
+  requires: [writing]
+  unlocks: []
+  bonus:
+    - terrain: coast
+      yield: gold
+      amount: 2

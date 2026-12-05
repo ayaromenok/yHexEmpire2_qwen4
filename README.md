@@ -3,7 +3,8 @@
 A small turn-based **4X** strategy game (e**X**plore, e**X**pand, e**X**ploit,
 e**X**terminate) built with **Godot 4.7 / GDScript**, driven and verified through
 the **Godot MCP Toolkit** addon. The world is a hexagonal map stored in a
-**cube coordinate system**.
+**cube coordinate system**, and every tunable game asset lives in a **YAML**
+file read and written by a hand-rolled YAML subset parser.
 
 ![hex map](icon.svg)
 
@@ -39,6 +40,7 @@ hyprctl dispatch "hl.dsp.window.move({window='address:' + '$A' + ', x=1370, y=10
 | `F` | Found a city with the selected settler |
 | `Space` | End turn |
 | `Y` / `G` | Toggle yield labels / hex grid |
+| `T` | Open the technology panel and pick research |
 | `N` | Generate a new world |
 
 ### The four X's
@@ -48,8 +50,10 @@ hyprctl dispatch "hl.dsp.window.move({window='address:' + '$A' + ', x=1370, y=10
 * **Expand** - settlers found cities; a city claims the hexes within radius 2 and
   works up to 4 of them (its own hex plus the three richest neighbours).
 * **Exploit** - terrain and resources (berries, wheat, timber, iron, silver, gems,
-  fish) produce food / production / gold. Food grows the city, hammers build units,
-  gold buys units instantly at double price.
+  fish) produce food / production / gold / science. Food grows the city, hammers
+  build units, gold buys units instantly at double price, science funds research.
+* **Technology** - a seven-node tree (assets/techs.yaml) gates stronger units
+  (spearman, crossbowman) and raises terrain yields everywhere the empire plays.
 * **Exterminate** - warriors, spearmen and scouts fight with terrain defence bonuses
   and counter-attacks; cities have walls and can be stormed and captured.
 
@@ -61,30 +65,71 @@ A game ends when one empire is the last one standing, or after `Game.MAX_TURNS`
 ```
 project.godot            main scene + window settings
 scenes/main.tscn         root Node2D with scripts/main.gd attached
+assets/terrain.yaml      tiles: names, colours, yields, movement, defence
+assets/resources.yaml    map improvements, their bonus yields and spawn weight
+assets/units.yaml        unit roster, stats and technology prerequisites
+assets/techs.yaml        technology tree: costs, prerequisites, unlocks, bonuses
+assets/game.yaml         global rules, colours, city names, build order
+scripts/yaml.gd          the YAML reader/writer (see below)
 scripts/hex_util.gd      cube-coordinate maths: neighbours, distance, rounding,
                          pixel conversion, area/ring queries
-scripts/game_data.gd     static tables: terrain, yields, resources, unit stats
+scripts/game_data.gd     loads and validates the YAML assets, typed accessors
 scripts/tile.gd          one hex: terrain, resource, borders, yields
 scripts/unit.gd          unit state (hp, movement points)
 scripts/city.gd          city state (population, food, production)
-scripts/player.gd        empire state (gold, fog, scouted city memory)
+scripts/player.gd        empire state (gold, science, techs, fog, scout memory)
 scripts/game.gd          the rules engine: map generation, pathfinding, combat,
-                         economy, victory, and the rival AI
+                         economy, research, victory, and the rival AI
 scripts/main.gd          the view: canvas drawing, mouse/keyboard input, HUD
-tests/smoke.gd           headless test: hex maths, 200-turn games, mechanics
+tests/yaml_test.gd       headless test: parser, writer, round trips, assets
+tests/smoke.gd           headless test: hex maths, 150-turn games, mechanics
 ```
 
-`Game` is pure logic with no nodes, so it runs headless:
+## YAML assets
+
+`scripts/yaml.gd` implements the subset of YAML the game needs, with no
+dependencies:
+
+```gdscript
+var terrain := Yaml.parse_file("res://assets/terrain.yaml")   # Dictionary
+var ok := Yaml.dump(terrain, "user://terrain_copy.yaml")      # writer
+var text := Yaml.stringify(value)                             # to a String
+```
+
+Reading covers block mappings and sequences, `- key: value` items that open a
+nested mapping, flow collections (`[1, 2, 3]`, `{a: 1}`), ints, floats, booleans,
+`null`, quoted strings and `#` comments. `try_parse()` / `try_parse_file()`
+return `{ok, value, error, line}` instead of printing, so a broken asset file is
+reported rather than fatal.
+
+Writing emits the same subset back, with short scalar lists as flow lists and
+strings quoted only when they would otherwise read back as numbers or booleans -
+so `parse(stringify(parse(text))) == parse(text)` holds for every asset file,
+which the test suite asserts. `GameData.dump_assets("dir")` exports the whole
+loaded database to `user://` as a round-trip check and as a starting point for
+modding.
+
+Assets are loaded once, lazily, by `GameData.ensure_loaded()` and validated:
+unknown terrain references, missing keys, and prerequisites that point at
+nonexistent units or technologies are reported on load.
+
+`Game` is pure logic with no nodes, so everything runs headless:
 
 ```sh
-godot --headless --path . -s res://tests/smoke.gd
+godot --headless --path . -s res://tests/yaml_test.gd   # reader/writer/assets
+godot --headless --path . -s res://tests/smoke.gd       # hex maths + gameplay
 ```
 
-The suite plays four full games against the AI and checks the invariants the
+`yaml_test.gd` covers the parser against a fixture with every construct it
+claims to support, writer round trips, quoting edge cases, malformed input, the
+shipped asset files, and the exporter.
+
+`smoke.gd` plays four full games against the AI and checks the invariants the
 renderer relies on (units never stand on water or stack, cube coordinates always
 satisfy `q + r + s = 0`, pixel/hex round-trips are lossless), plus targeted
 checks of each 4X mechanic: fog reveal, city founding and borders, city income
-and production completion, combat damage, and city capture.
+and production completion, combat damage, city capture, and the technology tree
+(gated units, research completion, yield bonuses).
 
 ## MCP workflow
 

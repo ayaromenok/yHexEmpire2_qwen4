@@ -1,0 +1,41 @@
+# Map improvements that can appear on a tile.
+#
+# Each entry:
+#   terrain - the terrain id this resource may spawn on
+#   yields  - [food, production, gold] added on top of the terrain's own yields
+#   weight  - relative spawn chance on a matching tile
+
+berries:
+  terrain: grass
+  yields: [2, 0, 0]
+  weight: 3
+
+wheat:
+  terrain: plains
+  yields: [2, 0, 0]
+  weight: 3
+
+timber:
+  terrain: forest
+  yields: [0, 1, 0]
+  weight: 4
+
+fish:
+  terrain: coast
+  yields: [2, 1, 0]
+  weight: 2
+
+iron:
+  terrain: hills
+  yields: [0, 2, 0]
+  weight: 2
+
+silver:
+  terrain: hills
+  yields: [0, 0, 3]
+  weight: 1
+
+gems:
+  terrain: mountain
+  yields: [0, 1, 3]
+  weight: 1

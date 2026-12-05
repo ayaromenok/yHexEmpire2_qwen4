@@ -1,0 +1,57 @@
+# Terrain ("tiles") of the yHexEmpire world.
+#
+# Each entry:
+#   name      - label shown in the inspector
+#   color     - [r, g, b] fill colour, 0..1
+#   yields    - [food, production, gold] base yield
+#   move      - movement points to enter, -1 when impassable
+#   defense   - bonus subtracted from incoming melee damage
+
+water:
+  name: Ocean
+  color: [0.13, 0.29, 0.53]
+  yields: [1, 0, 1]
+  move: -1
+  defense: 0
+
+coast:
+  name: Coast
+  color: [0.22, 0.45, 0.66]
+  yields: [2, 0, 1]
+  move: -1
+  defense: 0
+
+grass:
+  name: Grass
+  color: [0.29, 0.55, 0.28]
+  yields: [2, 0, 0]
+  move: 1
+  defense: 0
+
+plains:
+  name: Plains
+  color: [0.55, 0.56, 0.31]
+  yields: [0, 1, 0]
+  move: 1
+  defense: 0
+
+forest:
+  name: Forest
+  color: [0.14, 0.38, 0.22]
+  yields: [1, 2, 0]
+  move: 2
+  defense: 3
+
+hills:
+  name: Hills
+  color: [0.50, 0.42, 0.31]
+  yields: [0, 2, 1]
+  move: 2
+  defense: 2
+
+mountain:
+  name: Mountain
+  color: [0.55, 0.55, 0.58]
+  yields: [0, 3, 0]
+  move: -1
+  defense: 4

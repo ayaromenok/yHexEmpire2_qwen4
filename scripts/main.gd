@@ -1,0 +1,530 @@
+extends Node2D
+## yHexEmpire_Qwen4 - a small turn-based 4X on a hex grid (cube coordinates).
+## Owns the view: drawing the world, mouse/keyboard input, and the HUD.
+
+var game: Game = null
+var camera: Camera2D = null
+
+var selected_unit: Unit = null
+var selected_city: City = null
+var selected_tile: Vector3i = Vector3i.ZERO
+var hover_tile: Vector3i = Vector3i.ZERO
+var reach: Dictionary = {}
+var show_yields := false
+var show_grid := true
+var _dragging := false
+var _last_mouse := Vector2.ZERO
+var _ui_built := false
+
+
+func _ready() -> void:
+	randomize()
+	camera = Camera2D.new()
+	add_child(camera)
+	camera.zoom = Vector2(1.35, 1.35)
+	camera.make_current()
+	_new_game(-1)
+	_build_ui()
+
+
+func _new_game(seed_value: int) -> void:
+	game = Game.new()
+	game.new_game(2, seed_value, Game.MAP_RADIUS)
+	selected_unit = null
+	selected_city = null
+	selected_tile = Vector3i.ZERO
+	reach.clear()
+	var focus := Vector2.ZERO
+	var owned := game.cities_of(0)
+	if not owned.is_empty():
+		selected_tile = owned[0].coord
+		focus = owned[0].center()
+	camera.position = focus
+	queue_redraw()
+
+
+# ------------------------------------------------------------------ input ----
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_WHEEL_UP and mb.pressed:
+			camera.zoom = (camera.zoom * 1.15).clamp(Vector2(0.45, 0.45), Vector2(2.4, 2.4))
+		elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN and mb.pressed:
+			camera.zoom = (camera.zoom / 1.15).clamp(Vector2(0.45, 0.45), Vector2(2.4, 2.4))
+		elif mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
+			_handle_click(_world_at(mb.position))
+		elif mb.button_index == MOUSE_BUTTON_LEFT and not mb.pressed:
+			_dragging = false
+		elif mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
+			_clear_selection()
+	elif event is InputEventMouseMotion:
+		var mm := event as InputEventMouseMotion
+		hover_tile = HexUtil.from_pixel(_world_at(mm.position))
+		if _dragging:
+			camera.position -= mm.relative / camera.zoom
+		queue_redraw()
+	elif event is InputEventKey and event.pressed:
+		_handle_key(event)
+
+
+## Screen/viewport coordinates -> world coordinates, honouring camera zoom and
+## the window stretch mode.
+func _world_at(viewport_pos: Vector2) -> Vector2:
+	return get_viewport().get_canvas_transform().affine_inverse() * viewport_pos
+
+
+func _handle_key(event: InputEventKey) -> void:
+	var pan := Vector2.ZERO
+	match event.keycode:
+		KEY_W, KEY_UP:
+			pan = Vector2(0, -60)
+		KEY_S, KEY_DOWN:
+			pan = Vector2(0, 60)
+		KEY_A, KEY_LEFT:
+			pan = Vector2(-60, 0)
+		KEY_D, KEY_RIGHT:
+			pan = Vector2(60, 0)
+		KEY_SPACE, KEY_ENTER:
+			_end_turn()
+		KEY_F:
+			_found_city()
+		KEY_Y:
+			show_yields = not show_yields
+		KEY_G:
+			show_grid = not show_grid
+		KEY_ESCAPE:
+			_clear_selection()
+		KEY_N:
+			_new_game(randi())
+	if pan != Vector2.ZERO:
+		camera.position += pan / camera.zoom
+	queue_redraw()
+
+
+func _handle_click(world_pos: Vector2) -> void:
+	var coord := HexUtil.from_pixel(world_pos)
+	if not game.tiles.has(coord):
+		return
+	selected_tile = coord
+	var unit := game.unit_at(coord)
+	var city := game.city_at(coord)
+	if selected_unit != null:
+		if unit != null and unit.owner_id == 0:
+			_select_unit(unit)
+			return
+		if reach.has(coord) and unit == null and city == null:
+			var path := game.path_to(selected_unit, coord)
+			game.move_unit(selected_unit, path)
+			_update_hud()
+			_select_unit(selected_unit)
+			queue_redraw()
+			return
+		if game.can_attack(selected_unit, coord):
+			var res := game.attack(selected_unit, coord)
+			_message(res.get("text", ""))
+			if selected_unit != null and game.units.has(selected_unit):
+				_select_unit(selected_unit)
+			else:
+				_clear_selection()
+			return
+	if selected_unit != null and unit == null and city == null and game.tiles.has(coord):
+		# Not in range: march as close as the movement points allow.
+		var step := game.approach_path(selected_unit, coord)
+		if not step.is_empty():
+			game.move_unit(selected_unit, step)
+			_select_unit(selected_unit)
+			queue_redraw()
+			return
+	if unit != null and unit.owner_id == 0:
+		_select_unit(unit)
+	elif city != null:
+		_select_city(city)
+	else:
+		_clear_selection()
+		reach.clear()
+	queue_redraw()
+
+
+func _select_unit(unit: Unit) -> void:
+	selected_unit = unit
+	selected_city = null
+	reach = game.reachable(unit) if unit.owner_id == game.current_player else {}
+	_update_hud()
+	queue_redraw()
+
+
+func _select_city(city: City) -> void:
+	selected_city = city
+	selected_unit = null
+	reach.clear()
+	_update_hud()
+	queue_redraw()
+
+
+func _clear_selection() -> void:
+	selected_unit = null
+	selected_city = null
+	reach.clear()
+	_update_hud()
+	queue_redraw()
+
+
+# --------------------------------------------------------------- turn flow ----
+
+func _end_turn() -> void:
+	if game.finished:
+		return
+	_clear_selection()
+	game.end_turn()
+	var guard := 0
+	while game.is_ai_turn() and guard < 4:
+		guard += 1
+		game.ai_take_turn()
+		game.end_turn()
+	_update_hud()
+	queue_redraw()
+
+
+func _found_city() -> void:
+	if selected_unit == null or selected_unit.type != GameData.UnitType.SETTLER:
+		return
+	var res := game.found_city(selected_unit)
+	_message(res.get("text", ""))
+	if res["ok"]:
+		_clear_selection()
+	_update_hud()
+
+
+func _message(text: String) -> void:
+	if message_label != null:
+		message_label.text = text
+
+
+# --------------------------------------------------------------------- HUD ----
+
+var top_panel: PanelContainer = null
+var status_label: Label = null
+var info_label: Label = null
+var message_label: Label = null
+var log_label: Label = null
+var action_bar: HBoxContainer = null
+var build_box: VBoxContainer = null
+var end_turn_button: Button = null
+
+
+func _build_ui() -> void:
+	var layer := CanvasLayer.new()
+	layer.name = "HUD"
+	add_child(layer)
+
+	top_panel = PanelContainer.new()
+	layer.add_child(top_panel)
+	_anchor(top_panel, Control.PRESET_TOP_LEFT, 620.0, 100.0)
+	var top_v := VBoxContainer.new()
+	top_panel.add_child(top_v)
+	status_label = _label(top_v, 20)
+	status_label.add_theme_color_override("font_color", Color(0.95, 0.95, 1.0))
+	message_label = _label(top_v, 15)
+	message_label.add_theme_color_override("font_color", Color(1.0, 0.9, 0.5))
+	var hint := _label(top_v, 13)
+	hint.text = "Click a unit, then a hex to move. WASD pan, wheel zoom, F found city, Space end turn."
+	hint.add_theme_color_override("font_color", Color(0.7, 0.75, 0.85))
+
+	var info_panel := PanelContainer.new()
+	layer.add_child(info_panel)
+	_anchor(info_panel, Control.PRESET_TOP_RIGHT, 342.0, 560.0)
+	var info_v := VBoxContainer.new()
+	info_panel.add_child(info_v)
+	info_label = _label(info_v, 15)
+	log_label = _label(info_v, 13)
+	log_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	log_label.custom_minimum_size = Vector2(310, 200)
+
+	action_bar = HBoxContainer.new()
+	layer.add_child(action_bar)
+	_anchor(action_bar, Control.PRESET_BOTTOM_LEFT, 780.0, 46.0)
+	end_turn_button = Button.new()
+	end_turn_button.text = "End Turn  [Space]"
+	end_turn_button.pressed.connect(_end_turn)
+	action_bar.add_child(end_turn_button)
+	var found_button := Button.new()
+	found_button.text = "Found City  [F]"
+	found_button.pressed.connect(_found_city)
+	action_bar.add_child(found_button)
+	var new_button := Button.new()
+	new_button.text = "New World  [N]"
+	new_button.pressed.connect(func(): _new_game(randi()))
+	action_bar.add_child(new_button)
+	var yield_button := Button.new()
+	yield_button.text = "Yields  [Y]"
+	yield_button.toggle_mode = true
+	yield_button.button_pressed = show_yields
+	yield_button.toggled.connect(_on_toggle_yields)
+	action_bar.add_child(yield_button)
+	var grid_button := Button.new()
+	grid_button.text = "Grid  [G]"
+	grid_button.toggle_mode = true
+	grid_button.button_pressed = show_grid
+	grid_button.toggled.connect(_on_toggle_grid)
+	action_bar.add_child(grid_button)
+
+	build_box = VBoxContainer.new()
+	layer.add_child(build_box)
+	_anchor(build_box, Control.PRESET_BOTTOM_LEFT, 340.0, 210.0)
+
+	_ui_built = true
+	game.log_message.connect(_message)
+	game.state_changed.connect(_update_hud)
+	_update_hud()
+
+
+## Pins a control to a screen corner with explicit offsets, so the HUD keeps its
+## shape at any window size.
+func _anchor(c: Control, preset: int, width: float, height: float) -> void:
+	c.set_anchors_preset(preset, false)
+	match preset:
+		Control.PRESET_TOP_LEFT:
+			c.offset_left = 12.0
+			c.offset_top = 12.0
+			c.offset_right = 12.0 + width
+			c.offset_bottom = 12.0 + height
+		Control.PRESET_TOP_RIGHT:
+			c.offset_left = -width
+			c.offset_top = 12.0
+			c.offset_right = -12.0
+			c.offset_bottom = 12.0 + height
+		Control.PRESET_BOTTOM_LEFT:
+			c.offset_left = 12.0
+			c.offset_top = -height
+			c.offset_right = 12.0 + width
+			c.offset_bottom = -12.0
+
+
+func _label(parent: Control, size: int) -> Label:
+	var l := Label.new()
+	l.add_theme_font_size_override("font_size", size)
+	parent.add_child(l)
+	return l
+
+
+func _update_hud() -> void:
+	if game == null or not _ui_built:
+		return
+	var p := game.player(0)
+	var status := "Turn %d   |   %s   |   Gold %d   |   Score %d" % [
+		game.turn, p.display_name, p.gold, game.score(0),
+	]
+	status_label.text = status
+	var cur := game.player(game.current_player)
+	if game.finished:
+		status = "GAME OVER - %s" % (game.player(game.winner_id).display_name if game.winner_id >= 0 else "Nobody")
+		status_label.text = status
+	if cur != null:
+		status_label.add_theme_color_override("font_color", cur.color)
+
+	var lines: Array[String] = []
+	if selected_unit != null:
+		lines.append("=== %s (hp %d/%d, moves %d/%d) ===" % [
+			selected_unit.name(), selected_unit.hp, selected_unit.max_hp,
+			selected_unit.moves_left, selected_unit.max_moves,
+		])
+		lines.append(str(selected_unit.stats()["desc"]))
+	if selected_city != null:
+		var income := game.city_income(selected_city)
+		lines.append("=== %s (size %d, hp %d/%d) ===" % [
+			selected_city.city_name, selected_city.population, selected_city.hp, selected_city.max_hp,
+		])
+		lines.append("Income: +%d food, +%d prod, +%d gold" % [income["food"], income["production"], income["gold"]])
+		lines.append("Building: %s" % (GameData.unit_name(selected_city.building) if selected_city.building >= 0 else "nothing"))
+		lines.append("Progress: %d / %d" % [selected_city.production, GameData.unit_cost(selected_city.building) if selected_city.building >= 0 else 0])
+	var t: Tile = game.tile_at(selected_tile)
+	if t != null and p.is_explored(selected_tile):
+		lines.append("--- %s %s ---" % [t.terrain_name(), ("(%s)" % t.resource) if t.resource != "" else ""])
+		lines.append("Yields: %s" % t.yield_text())
+		lines.append("Cube: (%d, %d, %d)" % [t.coord.x, t.coord.y, t.coord.z])
+		var vis := p.visibility(t.coord)
+		lines.append("Fog: %s" % ["seen", "explored", "visible"][vis])
+	info_label.text = "\n".join(lines)
+
+	var log_lines: Array[String] = []
+	var start := maxi(0, game.history.size() - 8)
+	for i in range(start, game.history.size()):
+		log_lines.append(game.history[i])
+	log_label.text = "\n".join(log_lines)
+
+	_update_build_buttons()
+	end_turn_button.disabled = game.finished or game.current_player != 0
+
+
+func _update_build_buttons() -> void:
+	for child in build_box.get_children():
+		child.queue_free()
+	if selected_city == null or selected_city.owner_id != 0:
+		return
+	var title := _label(build_box, 16)
+	title.text = "Train in %s:" % selected_city.city_name
+	var row := HBoxContainer.new()
+	build_box.add_child(row)
+	var my_turn := game.current_player == 0
+	for type in GameData.BUILD_ORDER:
+		var col := VBoxContainer.new()
+		row.add_child(col)
+		var cost := GameData.unit_cost(type)
+		var gold := cost * 2
+		var train := Button.new()
+		train.text = "%s\n%d prod" % [GameData.unit_name(type), cost]
+		train.tooltip_text = str(GameData.UNITS[type]["desc"])
+		train.disabled = not my_turn
+		train.pressed.connect(_on_train.bind(type))
+		col.add_child(train)
+		var buy := Button.new()
+		buy.text = "buy %dg" % gold
+		buy.disabled = not my_turn or not game.can_buy(selected_city, type)
+		buy.pressed.connect(_on_buy.bind(type))
+		col.add_child(buy)
+	var cancel := Button.new()
+	cancel.text = "Close"
+	cancel.pressed.connect(_clear_selection)
+	build_box.add_child(cancel)
+
+
+func _on_train(type: int) -> void:
+	if selected_city == null:
+		return
+	var res := game.set_production(selected_city, type)
+	_message(res.get("text", ""))
+	_update_hud()
+	queue_redraw()
+
+
+func _on_toggle_yields(on: bool) -> void:
+	show_yields = on
+	queue_redraw()
+
+
+func _on_toggle_grid(on: bool) -> void:
+	show_grid = on
+	queue_redraw()
+
+
+func _on_buy(type: int) -> void:
+	if selected_city == null:
+		return
+	var res := game.buy_unit(selected_city, type)
+	_message(res.get("text", ""))
+	_update_hud()
+	queue_redraw()
+
+
+# ---------------------------------------------------------------- drawing ----
+
+func _draw() -> void:
+	if game == null:
+		return
+	var local := game.player(0)
+	var size := HexUtil.HEX_SIZE
+	for coord in game.tiles.keys():
+		var tile: Tile = game.tiles[coord]
+		var center := tile.center()
+		var vis := local.visibility(coord)
+		if vis == GameData.Vis.UNSEEN:
+			# Only the fringe of the fog is drawn, so the world fades into black.
+			if not _touches_explored(coord):
+				continue
+			draw_polygon(HexUtil.polygon_points(center, size - 0.8), PackedColorArray([Color(0.07, 0.08, 0.12)]))
+			var fog_pts := HexUtil.polygon_points(center, size - 0.8)
+			fog_pts.append(fog_pts[0])
+			draw_polyline(fog_pts, Color(0.16, 0.18, 0.24), 1.0)
+			continue
+		var explored := vis == GameData.Vis.EXPLORED
+		var fill: Color = GameData.TERRAIN_COLORS[tile.terrain]
+		if explored:
+			fill = fill.darkened(0.45)
+		draw_polygon(HexUtil.polygon_points(center, size - 0.8), PackedColorArray([fill]))
+		if show_grid:
+			var pts := HexUtil.polygon_points(center, size - 0.8)
+			pts.append(pts[0])
+			draw_polyline(pts, Color(0, 0, 0, 0.22), 1.0)
+		if tile.owner_id >= 0:
+			var border := HexUtil.polygon_points(center, size - 2.5)
+			border.append(border[0])
+			draw_polyline(border, GameData.PLAYER_COLORS[tile.owner_id % GameData.PLAYER_COLORS.size()], 2.5)
+		if show_yields and not explored:
+			_draw_centered(center + Vector2(0, size * 0.55), tile.yield_text(), 11, Color(1, 1, 1, 0.85))
+		if tile.resource != "" and not explored:
+			_draw_centered(center + Vector2(0, -size * 0.45), tile.resource.capitalize(), 11, Color(1, 0.95, 0.6))
+
+	if selected_tile != Vector3i.ZERO and game.tiles.has(selected_tile) and local.visibility(selected_tile) != GameData.Vis.UNSEEN:
+		var pts := HexUtil.polygon_points(game.tiles[selected_tile].center(), size - 1.0)
+		pts.append(pts[0])
+		draw_polyline(pts, Color(1, 1, 1, 0.9), 3.0)
+
+	for coord in reach.keys():
+		var pts := HexUtil.polygon_points(game.tiles[coord].center(), size - 3.0)
+		draw_polygon(pts, PackedColorArray([Color(1.0, 0.95, 0.35, 0.16)]))
+		pts.append(pts[0])
+		draw_polyline(pts, Color(1.0, 0.95, 0.4, 0.75), 2.0)
+
+	if selected_unit != null and game.units.has(selected_unit):
+		var atk := HexUtil.polygon_points(game.tiles[selected_unit.coord].center(), size - 3.0)
+		atk.append(atk[0])
+		draw_polyline(atk, Color(1, 0.35, 0.35, 0.9), 2.5)
+
+	for city in game.cities:
+		if not city.is_alive() or local.visibility(city.coord) == GameData.Vis.UNSEEN:
+			continue
+		_draw_city(city, local)
+	for unit in game.units:
+		if not unit.is_alive() or local.visibility(unit.coord) == GameData.Vis.UNSEEN:
+			continue
+		_draw_unit(unit, local)
+
+
+
+func _draw_city(city: City, local: Player) -> void:
+	var center := city.center()
+	var color: Color = GameData.PLAYER_COLORS[city.owner_id % GameData.PLAYER_COLORS.size()]
+	if not local.is_explored(city.coord):
+		color = Color(0.3, 0.3, 0.3)
+	draw_circle(center, HexUtil.HEX_SIZE * 0.46, color)
+	draw_arc(center, HexUtil.HEX_SIZE * 0.46, 0, TAU, 24, Color(1, 1, 1, 0.9), 2.0)
+	_draw_centered(center + Vector2(0, -_city_label_offset()), city.city_name, 14, Color(1, 1, 1))
+	_draw_bar(center + Vector2(-18, 18), 36, float(city.hp) / float(city.max_hp), Color(0.2, 0.9, 0.3))
+
+
+func _draw_unit(unit: Unit, local: Player) -> void:
+	var center := unit.center()
+	var color: Color = GameData.PLAYER_COLORS[unit.owner_id % GameData.PLAYER_COLORS.size()]
+	var selected := selected_unit != null and selected_unit.id == unit.id
+	draw_circle(center, HexUtil.HEX_SIZE * 0.26, color.darkened(0.55))
+	draw_arc(center, HexUtil.HEX_SIZE * 0.26, 0, TAU, 20, color, 3.0)
+	if selected:
+		draw_arc(center, HexUtil.HEX_SIZE * 0.34, 0, TAU, 24, Color(1, 1, 0.3), 2.0)
+	_draw_centered(center, unit.glyph(), 16, Color(1, 1, 1))
+	_draw_bar(center + Vector2(-12, 11), 24, float(unit.hp) / float(unit.max_hp), Color(0.9, 0.85, 0.2))
+	if unit.owner_id == game.current_player and unit.moves_left <= 0 and not unit.acted:
+		_draw_centered(center + Vector2(0, -18), "z", 12, Color(1, 1, 1, 0.6))
+
+
+func _city_label_offset() -> float:
+	return HexUtil.HEX_SIZE * 0.72
+
+
+func _touches_explored(coord: Vector3i) -> bool:
+	var local := game.player(0)
+	for n in HexUtil.neighbors(coord):
+		if local.visibility(n) != GameData.Vis.UNSEEN:
+			return true
+	return false
+
+
+func _draw_bar(pos: Vector2, width: float, frac: float, color: Color) -> void:
+	draw_rect(Rect2(pos, Vector2(width, 4)), Color(0, 0, 0, 0.6))
+	draw_rect(Rect2(pos, Vector2(width * clampf(frac, 0.0, 1.0), 4)), color)
+
+
+func _draw_centered(pos: Vector2, text: String, size: int, color: Color) -> void:
+	var font := ThemeDB.fallback_font
+	var w := font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, size).x
+	draw_string(font, pos - Vector2(w * 0.5, 0), text, HORIZONTAL_ALIGNMENT_LEFT, -1, size, color)

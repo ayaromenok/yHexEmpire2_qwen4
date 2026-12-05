@@ -1,0 +1,917 @@
+class_name Game
+extends RefCounted
+## Rules engine for yHexEmpire: map generation, fog of war, movement, combat,
+## city economy, and a simple rival AI. Pure logic - no nodes, no drawing.
+
+signal log_message(text: String)
+signal state_changed
+signal turn_started(player_id: int)
+signal game_finished(winner_id: int)
+
+const MAP_RADIUS := 11
+const MAX_TURNS := 150 ## After this the highest score wins (points victory).
+
+var rng := RandomNumberGenerator.new()
+var tiles: Dictionary = {} ## Vector3i -> Tile
+var units: Array = []
+var cities: Array = []
+var players: Array = []
+var history: Array[String] = []
+var turn := 1
+var current_player := 0
+var finished := false
+var winner_id := -1
+
+var _next_id := 1
+var _city_names := [
+	"Aurora", "Babylon", "Cascadia", "Delphi", "Eos", "Fjordheim", "Golan", "Helios",
+	"Ithaca", "Kyoto", "Lumina", "Myra", "Nostria", "Ostmark", "Pyrrhus", "Quessa",
+]
+
+
+# ---------------------------------------------------------------- setup ----
+
+func new_game(player_count := 2, seed_value := -1, radius := MAP_RADIUS) -> void:
+	tiles.clear()
+	units.clear()
+	cities.clear()
+	players.clear()
+	history.clear()
+	turn = 1
+	current_player = 0
+	finished = false
+	winner_id = -1
+	_next_id = 1
+	rng.seed = seed_value if seed_value >= 0 else Time.get_ticks_usec()
+	_generate_map(radius)
+	for i in player_count:
+		var p := Player.new()
+		p.id = i
+		p.display_name = "Player" if i == 0 else "Rival %d" % i
+		p.color = GameData.PLAYER_COLORS[i % GameData.PLAYER_COLORS.size()]
+		p.is_ai = i != 0
+		p.gold = 10
+		players.append(p)
+	_place_empires()
+	refresh_visibility()
+	_log("A new world takes shape. Turn 1 - %s." % players[0].display_name)
+
+
+func _generate_map(radius: int) -> void:
+	var elev := FastNoiseLite.new()
+	elev.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	elev.frequency = 0.014
+	elev.seed = rng.seed
+	var moist := FastNoiseLite.new()
+	moist.noise_type = FastNoiseLite.TYPE_SIMPLEX_SMOOTH
+	moist.frequency = 0.026
+	moist.seed = rng.seed ^ 0x5F5F
+
+	for c in HexUtil.area(Vector3i.ZERO, radius):
+		var t := Tile.new()
+		t.coord = c
+		var px := HexUtil.to_pixel(c)
+		var e := elev.get_noise_2d(px.x, px.y) * 0.5 + 0.5
+		# Fade to ocean near the map edge so the world is island-shaped.
+		var edge := float(radius - HexUtil.distance(c, Vector3i.ZERO)) / float(radius)
+		e -= (1.0 - clampf(edge * 3.0, 0.0, 1.0)) * 0.45
+		var m := moist.get_noise_2d(px.x, px.y) * 0.5 + 0.5
+		if e < 0.30:
+			t.terrain = GameData.Terrain.WATER
+		elif e < 0.36:
+			t.terrain = GameData.Terrain.COAST
+		elif e > 0.80:
+			t.terrain = GameData.Terrain.MOUNTAIN
+		elif e > 0.68:
+			t.terrain = GameData.Terrain.HILLS
+		elif m > 0.56:
+			t.terrain = GameData.Terrain.FOREST
+		elif m > 0.42:
+			t.terrain = GameData.Terrain.GRASS
+		else:
+			t.terrain = GameData.Terrain.PLAINS
+		tiles[c] = t
+
+	for c in tiles.keys():
+		var t: Tile = tiles[c]
+		if rng.randf() > 0.16:
+			continue
+		for res_name in GameData.RESOURCES.keys():
+			if GameData.RESOURCE_TERRAIN[res_name] == t.terrain:
+				if rng.randf() < 0.35:
+					t.resource = res_name
+				break
+
+
+func _place_empires() -> void:
+	var starts: Array[Vector3i] = []
+	for i in players.size():
+		var ang := TAU * float(i) / float(players.size()) + 0.4
+		var ring := maxi(4, MAP_RADIUS - 3)
+		var wish := Vector2(cos(ang), sin(ang)) * (ring * HexUtil.HEX_SIZE * 1.5)
+		var spot := _find_start_near(HexUtil.from_pixel(wish), starts)
+		if spot == Vector3i.ZERO and not starts.is_empty():
+			spot = _find_start_near(starts[0], starts)
+		starts.append(spot)
+
+	for i in players.size():
+		var p: Player = players[i]
+		var capital := _found_city_at(starts[i], p.id, "Capital")
+		if capital == null:
+			_log("%s could not find a home hex." % p.display_name)
+			continue
+		for type in [GameData.UnitType.SETTLER, GameData.UnitType.SCOUT, GameData.UnitType.WARRIOR, GameData.UnitType.WARRIOR]:
+			if _spawn_unit_at(starts[i], type, p.id) == null:
+				_log("%s has no room to deploy a %s." % [p.display_name, GameData.unit_name(type)])
+		_log("%s settles %s." % [p.display_name, capital.city_name])
+
+
+## Spirals outward from `wish` until a passable, unclaimed hex far enough from
+## every other start is found.
+func _find_start_near(wish: Vector3i, taken: Array) -> Vector3i:
+	for r in range(0, MAP_RADIUS + 2):
+		for c in HexUtil.area(wish, r):
+			if not tiles.has(c) or not tiles[c].is_passable():
+				continue
+			if HexUtil.distance(c, Vector3i.ZERO) < 3:
+				continue
+			if city_at(c) != null or unit_at(c) != null:
+				continue
+			var ok := true
+			for s in taken:
+				if HexUtil.distance(c, s) < 8:
+					ok = false
+			if ok:
+				return c
+	for c in tiles.keys():
+		if tiles[c].is_passable() and city_at(c) == null and unit_at(c) == null:
+			return c
+	return Vector3i.ZERO
+
+
+# ------------------------------------------------------------- lookups ----
+
+func tile_at(c: Vector3i) -> Tile:
+	return tiles.get(c, null)
+
+
+func unit_at(c: Vector3i) -> Unit:
+	for u in units:
+		if u.is_alive() and u.coord == c:
+			return u
+	return null
+
+
+func city_at(c: Vector3i) -> City:
+	for ct in cities:
+		if ct.is_alive() and ct.coord == c:
+			return ct
+	return null
+
+
+func units_of(player_id: int) -> Array:
+	var out: Array = []
+	for u in units:
+		if u.is_alive() and u.owner_id == player_id:
+			out.append(u)
+	return out
+
+
+func cities_of(player_id: int) -> Array:
+	var out: Array = []
+	for c in cities:
+		if c.is_alive() and c.owner_id == player_id:
+			out.append(c)
+	return out
+
+
+func alive_players() -> Array:
+	var out: Array = []
+	for p in players:
+		if not p.eliminated:
+			out.append(p)
+	return out
+
+
+func player(id: int) -> Player:
+	return players[id] if id >= 0 and id < players.size() else null
+
+
+func current_player_name() -> String:
+	var p := player(current_player)
+	return p.display_name if p != null else "-"
+
+
+func is_ai_turn() -> bool:
+	var p := player(current_player)
+	return p != null and p.is_ai and not finished
+
+
+# ------------------------------------------------------------ fog of war ----
+
+func refresh_visibility() -> void:
+	for p in players:
+		p.clear_visibility()
+	for p in players:
+		for u in units:
+			if u.is_alive() and u.owner_id == p.id:
+				_reveal(p, u.coord, u.vision())
+		for c in cities:
+			if c.is_alive() and c.owner_id == p.id:
+				_reveal(p, c.coord, 3)
+		# Anything seen stays on the map as a memory once fog rolls back in.
+		for c in cities:
+			if c.is_alive() and c.owner_id != p.id and p.is_visible(c.coord):
+				if not p.known_cities.has(c.coord):
+					p.known_cities.append(c.coord)
+
+
+func _reveal(p: Player, center: Vector3i, radius: int) -> void:
+	for c in HexUtil.area(center, radius):
+		if tiles.has(c):
+			p.set_visibility(c, GameData.Vis.VISIBLE)
+
+
+# -------------------------------------------------------------- movement ----
+
+## Dijkstra over passable hexes. Returns {coord: {"cost": int, "from": Vector3i}}.
+func reachable(unit: Unit) -> Dictionary:
+	var result := {}
+	var costs := {unit.coord: 0}
+	var parents := {unit.coord: unit.coord}
+	var frontier: Array = [unit.coord]
+	while not frontier.is_empty():
+		var next: Array = []
+		for c in frontier:
+			var base_cost: int = costs[c]
+			for n in HexUtil.neighbors(c):
+				if not tiles.has(n):
+					continue
+				var t: Tile = tiles[n]
+				if not t.is_passable():
+					continue
+				var occ := unit_at(n)
+				if occ != null and occ.owner_id != unit.owner_id:
+					continue
+				var ct := city_at(n)
+				if ct != null and ct.coord != unit.coord and ct.owner_id != unit.owner_id:
+					continue
+				var nc := base_cost + t.move_cost()
+				if nc > unit.moves_left:
+					continue
+				if costs.has(n) and nc >= costs[n]:
+					continue
+				costs[n] = nc
+				parents[n] = c
+				next.append(n)
+		frontier = next
+	for k in costs.keys():
+		if k == unit.coord:
+			continue
+		result[k] = {"cost": costs[k], "from": parents[k]}
+	return result
+
+
+func path_to(unit: Unit, target: Vector3i) -> Array:
+	var reach := reachable(unit)
+	if not reach.has(target):
+		return []
+	return _trace(unit, reach, target)
+
+
+## Like `path_to`, but walks as far as the unit can toward a target that is out
+## of reach - the classic "march toward" behaviour for AI and clicked orders.
+func approach_path(unit: Unit, target: Vector3i) -> Array:
+	var reach := reachable(unit)
+	if reach.has(target):
+		return _trace(unit, reach, target)
+	var best := Vector3i.ZERO
+	var best_d := 99999999
+	for k in reach.keys():
+		var d := HexUtil.distance(k, target)
+		if d < best_d:
+			best_d = d
+			best = k
+	if best_d >= 99999999:
+		return []
+	return _trace(unit, reach, best)
+
+
+## Walks the parent chain backwards, dropping the hex the unit already stands on.
+func _trace(unit: Unit, reach: Dictionary, target: Vector3i) -> Array:
+	var path: Array = []
+	var cur: Vector3i = target
+	var guard := 0
+	while cur != unit.coord and reach.has(cur) and guard < 4096:
+		guard += 1
+		path.append(cur)
+		cur = reach[cur]["from"]
+	path.reverse()
+	return path
+
+
+## Walks a unit along `path` until movement points run out.
+func move_unit(unit: Unit, path: Array) -> int:
+	var steps := 0
+	for step in path:
+		if not tiles.has(step) or unit.moves_left <= 0:
+			break
+		var cost: int = tiles[step].move_cost()
+		if cost <= 0 or cost > unit.moves_left:
+			break
+		var occ := unit_at(step)
+		if occ != null and occ.id != unit.id:
+			break
+		unit.coord = step
+		unit.moves_left -= cost
+		steps += 1
+	if steps > 0:
+		refresh_visibility()
+		state_changed.emit()
+	return steps
+
+
+# ---------------------------------------------------------------- combat ----
+
+func can_attack(attacker: Unit, target: Vector3i) -> bool:
+	if finished or attacker == null or not attacker.is_alive():
+		return false
+	if attacker.owner_id != current_player:
+		return false
+	if attacker.acted or attacker.attack_power() <= 0:
+		return false
+	if not tiles.has(target):
+		return false
+	var d_unit := unit_at(target)
+	if d_unit != null:
+		return d_unit.owner_id != attacker.owner_id and HexUtil.distance(attacker.coord, target) == 1
+	var city := city_at(target)
+	if city != null:
+		return city.owner_id != attacker.owner_id and HexUtil.distance(attacker.coord, target) <= 2
+	return false
+
+
+func attack(attacker: Unit, target: Vector3i) -> Dictionary:
+	var out := {"ok": false, "text": ""}
+	if not can_attack(attacker, target):
+		out["text"] = "Cannot attack there."
+		return out
+	var t: Tile = tiles[target]
+	var defender_unit := unit_at(target)
+	var defender_city: City = city_at(target)
+	var raw := attacker.attack_power() * (0.55 + 0.45 * float(attacker.hp) / float(attacker.max_hp))
+	raw *= rng.randf_range(0.85, 1.15)
+	if defender_unit != null:
+		var dmg := maxi(1, int(round(raw)) - t.defense_bonus())
+		defender_unit.hp -= dmg
+		var counter := 0
+		if defender_unit.is_alive() and defender_unit.attack_power() > 0:
+			counter = maxi(1, int(round(defender_unit.attack_power() * 0.5 * float(defender_unit.hp) / float(defender_unit.max_hp))) - t.defense_bonus())
+			attacker.hp -= counter
+		out["text"] = "%s hits %s for %d" % [attacker.name(), defender_unit.name(), dmg]
+		if counter > 0:
+			out["text"] += " (%d back)" % counter
+		if not defender_unit.is_alive():
+			_log("%s's %s is destroyed near %s" % [player(defender_unit.owner_id).display_name, defender_unit.name(), t.coord])
+			units.erase(defender_unit)
+			if HexUtil.distance(attacker.coord, target) == 1 and t.is_passable():
+				var cost := t.move_cost()
+				if attacker.moves_left >= cost:
+					attacker.coord = target
+					attacker.moves_left -= cost
+					out["ok"] = true
+					out["move"] = true
+		if not attacker.is_alive():
+			units.erase(attacker)
+			_log("%s's %s falls in battle" % [player(attacker.owner_id).display_name, attacker.name()])
+	elif defender_city != null:
+		var dmg := maxi(1, int(round(raw)) - defender_city.defense() / 4)
+		defender_city.hp -= dmg
+		out["text"] = "%s storms %s for %d" % [attacker.name(), defender_city.city_name, dmg]
+		var wall := maxi(2, defender_city.defense() / 3)
+		attacker.hp -= wall
+		out["text"] += " (%d wall damage)" % wall
+		if defender_city.hp <= 0:
+			_capture_city(defender_city, attacker.owner_id)
+			out["ok"] = true
+			out["capture"] = true
+		if not attacker.is_alive():
+			units.erase(attacker)
+	else:
+		out["text"] = "Nothing to attack there."
+	attacker.acted = true
+	refresh_visibility()
+	_check_victory()
+	state_changed.emit()
+	return out
+
+
+func _capture_city(city: City, new_owner: int) -> void:
+	city.owner_id = new_owner
+	city.hp = maxi(1, city.max_hp / 2)
+	city.population = maxi(1, city.population - 1)
+	city.production = 0
+	city.building = -1
+	_recompute_borders()
+	_log("%s captures %s!" % [player(new_owner).display_name, city.city_name])
+
+
+# ----------------------------------------------------------------- cities ----
+
+func found_city(unit: Unit) -> Dictionary:
+	var out := {"ok": false, "text": ""}
+	if unit.type != GameData.UnitType.SETTLER:
+		out["text"] = "Only a settler can found a city."
+		return out
+	if not _city_spot_valid(unit.coord, unit.owner_id, 3):
+		out["text"] = "Too close to another city."
+		return out
+	var city := _found_city_at(unit.coord, unit.owner_id, _next_city_name(unit.owner_id))
+	if city == null:
+		out["text"] = "No room to settle here."
+		return out
+	units.erase(unit)
+	unit.moves_left = 0
+	_recompute_borders()
+	out["ok"] = true
+	out["city"] = city
+	out["text"] = "%s founded by %s." % [city.city_name, player(unit.owner_id).display_name]
+	_log(out["text"])
+	refresh_visibility()
+	state_changed.emit()
+	return out
+
+
+func _found_city_at(c: Vector3i, owner_id: int, city_name: String) -> City:
+	if not tiles.has(c) or not tiles[c].is_passable():
+		return null
+	if city_at(c) != null:
+		return null
+	var city := City.new()
+	city.id = _next_id
+	_next_id += 1
+	city.coord = c
+	city.owner_id = owner_id
+	city.city_name = city_name
+	city.hp = GameData.CITY_MAX_HP
+	city.max_hp = GameData.CITY_MAX_HP
+	city.population = 1
+	city.founded_turn = turn
+	cities.append(city)
+	_recompute_borders()
+	return city
+
+
+func _next_city_name(owner_id: int) -> String:
+	var idx := cities_of(owner_id).size()
+	if idx < _city_names.size():
+		return _city_names[idx]
+	return "City %d" % (idx + 1)
+
+
+func _city_spot_valid(c: Vector3i, _owner_id: int, min_dist: int) -> bool:
+	if not tiles.has(c) or not tiles[c].is_passable():
+		return false
+	if city_at(c) != null:
+		return false
+	for other in cities:
+		if HexUtil.distance(other.coord, c) < min_dist:
+			return false
+	return true
+
+
+func _recompute_borders() -> void:
+	for c in tiles.keys():
+		tiles[c].owner_id = -1
+	for city in cities:
+		for c in HexUtil.area(city.coord, GameData.CITY_WORK_RADIUS):
+			if tiles.has(c) and tiles[c].owner_id == -1:
+				tiles[c].owner_id = city.owner_id
+
+
+## Best tiles worked by a city: its own hex plus the richest free neighbours.
+func city_work_tiles(city: City) -> Array:
+	var out: Array = [tiles[city.coord]]
+	var candidates: Array = []
+	for c in HexUtil.area(city.coord, GameData.CITY_WORK_RADIUS):
+		if c == city.coord or not tiles.has(c):
+			continue
+		var t: Tile = tiles[c]
+		if city_at(c) != null:
+			continue
+		if t.is_water() and t.terrain != GameData.Terrain.COAST:
+			continue
+		if t.owner_id != -1 and t.owner_id != city.owner_id:
+			continue
+		candidates.append(t)
+	candidates.sort_custom(func(a, b): return _yield_value(b) > _yield_value(a))
+	for t in candidates:
+		if out.size() >= GameData.CITY_WORK_SLOTS + 1:
+			break
+		out.append(t)
+	return out
+
+
+func _yield_value(t: Tile) -> int:
+	var y := t.yields()
+	return int(y[0]) + int(y[1]) + int(y[2])
+
+
+func city_income(city: City) -> Dictionary:
+	var food := 0
+	var prod := 0
+	var gold := 0
+	for t in city_work_tiles(city):
+		var y: Array = t.yields()
+		food += int(y[0])
+		prod += int(y[1])
+		gold += int(y[2])
+	# Every city trades a little on its own.
+	food += 1
+	prod += 1
+	gold += 1 + city.population
+	return {"food": food, "production": prod, "gold": gold}
+
+
+func _produce_city(city: City) -> void:
+	var income := city_income(city)
+	player(city.owner_id).gold += int(income["gold"])
+	city.food += int(income["food"])
+	var need := GameData.CITY_FOOD_PER_POP + city.population * 4
+	if city.food >= need:
+		city.food -= need
+		city.population += 1
+		_log("%s grows to size %d." % [city.city_name, city.population])
+	city.production += int(income["production"])
+	if city.building < 0:
+		# Idle hammers are banked, but capped so the number stays meaningful.
+		city.production = mini(city.production, 3 * _max_unit_cost())
+		return
+	var cost := GameData.unit_cost(city.building)
+	if city.production >= cost:
+		city.production -= cost
+		var u := _spawn_unit_at(city.coord, city.building, city.owner_id)
+		if u != null:
+			_log("%s finishes a %s." % [city.city_name, u.name()])
+			city.building = -1
+		else:
+			city.production = cost
+
+
+## Places a new unit on the hex or a free neighbour.
+func _spawn_unit_at(c: Vector3i, type: int, owner_id: int) -> Unit:
+	var target := c
+	if unit_at(target) != null or city_at(target) != null:
+		target = Vector3i.ZERO
+		var found := false
+		for n in HexUtil.neighbors(c):
+			if not tiles.has(n) or not tiles[n].is_passable():
+				continue
+			if unit_at(n) != null or city_at(n) != null:
+				continue
+			target = n
+			found = true
+			break
+		if not found:
+			return null
+	var u := Unit.new()
+	u.id = _next_id
+	_next_id += 1
+	u.type = type
+	u.owner_id = owner_id
+	u.coord = target
+	u.max_hp = int(GameData.UNITS[type]["hp"])
+	u.hp = u.max_hp
+	u.max_moves = int(GameData.UNITS[type]["move"])
+	u.moves_left = u.max_moves
+	units.append(u)
+	return u
+
+
+func set_production(city: City, type: int) -> Dictionary:
+	if city.owner_id != current_player:
+		return {"ok": false, "text": "Not your turn."}
+	city.building = type
+	return {"ok": true, "text": "%s is training a %s." % [city.city_name, GameData.unit_name(type)]}
+
+
+func can_buy(city: City, type: int) -> bool:
+	return player(city.owner_id).gold >= GameData.unit_cost(type) * 2
+
+
+func buy_unit(city: City, type: int) -> Dictionary:
+	var price := GameData.unit_cost(type) * 2
+	if not can_buy(city, type):
+		return {"ok": false, "text": "Not enough gold."}
+	var u := _spawn_unit_at(city.coord, type, city.owner_id)
+	if u == null:
+		return {"ok": false, "text": "No room in the city."}
+	player(city.owner_id).gold -= price
+	u.moves_left = 0
+	return {"ok": true, "text": "%s bought for %d gold." % [u.name(), price]}
+
+
+# ------------------------------------------------------------------ turns ----
+
+func end_turn() -> void:
+	if finished:
+		return
+	_produce_for(current_player)
+	_check_victory()
+	if finished:
+		return
+	current_player = (current_player + 1) % players.size()
+	if current_player == 0:
+		turn += 1
+		if turn > MAX_TURNS:
+			_varictory_on_points()
+			return
+	refresh_visibility()
+	_start_turn(current_player)
+
+
+func _produce_for(player_id: int) -> void:
+	for c in cities_of(player_id).duplicate():
+		_produce_city(c)
+
+
+func _max_unit_cost() -> int:
+	var worst := 0
+	for type in GameData.UNITS.keys():
+		worst = maxi(worst, int(GameData.UNITS[type]["cost"]))
+	return worst
+
+
+func _start_turn(player_id: int) -> void:
+	for u in units_of(player_id):
+		u.refresh_turn()
+		# Units mend faster inside their own borders or on a friendly city.
+		var t: Tile = tiles.get(u.coord, null)
+		var home := city_at(u.coord)
+		if home != null and home.owner_id == player_id:
+			u.heal(25)
+		elif t != null and t.owner_id == player_id:
+			u.heal(10)
+	_log("Turn %d - %s (%d gold)." % [turn, player(player_id).display_name, player(player_id).gold])
+	state_changed.emit()
+	turn_started.emit(player_id)
+
+
+func _check_victory() -> void:
+	if finished:
+		return
+	for p in players:
+		if p.eliminated:
+			continue
+		if cities_of(p.id).is_empty() and units_of(p.id).is_empty():
+			p.eliminated = true
+			_log("%s has been eliminated!" % p.display_name)
+	var alive := alive_players()
+	if alive.size() <= 1 and players.size() > 1:
+		finished = true
+		winner_id = alive[0].id if not alive.is_empty() else -1
+		_log("Victory! %s controls the world." % (player(winner_id).display_name if winner_id >= 0 else "Nobody"))
+		game_finished.emit(winner_id)
+
+
+func _varictory_on_points() -> void:
+	var best_id := -1
+	var best_score := -1
+	for p in players:
+		if p.eliminated:
+			continue
+		var s := score(p.id)
+		if s > best_score:
+			best_score = s
+			best_id = p.id
+	finished = true
+	winner_id = best_id
+	_log("Time runs out - %s wins on points with %d." % [player(best_id).display_name, best_score])
+	game_finished.emit(winner_id)
+	state_changed.emit()
+
+
+# -------------------------------------------------------------------- AI ----
+
+func ai_take_turn() -> int:
+	var pid := current_player
+	if not is_ai_turn():
+		return 0
+	var actions := 0
+	for c in cities_of(pid):
+		if c.building < 0:
+			c.building = _ai_choose_build(c)
+			actions += 1
+	for u in units_of(pid).duplicate():
+		if not u.is_alive():
+			continue
+		actions += _ai_unit_action(u)
+	actions += _ai_spend_gold(pid)
+	if actions > 0:
+		state_changed.emit()
+	return actions
+
+
+## Rich empires raise extra levies instead of letting gold rot in the vault.
+func _ai_spend_gold(pid: int) -> int:
+	var p := player(pid)
+	var spent := 0
+	for c in cities_of(pid):
+		if p.gold < 250 or units_of(pid).size() >= AI_UNIT_CAP:
+			break
+		var res := buy_unit(c, GameData.UnitType.WARRIOR if rng.randf() < 0.75 else GameData.UnitType.SPEARMAN)
+		if res["ok"]:
+			spent += 1
+	return spent
+
+
+const AI_UNIT_CAP := 12
+const AI_CITY_CAP := 6
+
+
+func _ai_choose_build(city: City) -> int:
+	var my_units := units_of(city.owner_id)
+	var settlers := 0
+	for u in my_units:
+		if u.type == GameData.UnitType.SETTLER:
+			settlers += 1
+	if cities_of(city.owner_id).size() < 3 and settlers < 2:
+		return GameData.UnitType.SETTLER
+	if my_units.size() >= AI_UNIT_CAP:
+		# Keep the hammer banked instead of stacking the world with spears.
+		return GameData.UnitType.SETTLER if cities_of(city.owner_id).size() < AI_CITY_CAP and settlers == 0 else -1
+	if my_units.size() < 4:
+		return GameData.UnitType.WARRIOR if rng.randf() < 0.7 else GameData.UnitType.SCOUT
+	return GameData.UnitType.SPEARMAN if rng.randf() < 0.4 else GameData.UnitType.WARRIOR
+
+
+func _ai_unit_action(unit: Unit) -> int:
+	match unit.type:
+		GameData.UnitType.SETTLER:
+			return _ai_settler(unit)
+		GameData.UnitType.SCOUT:
+			return _ai_scout(unit)
+		_:
+			return _ai_military(unit)
+
+
+func _ai_settler(unit: Unit) -> int:
+	var pid := unit.owner_id
+	if cities_of(pid).size() < AI_CITY_CAP and _city_spot_valid(unit.coord, pid, 4):
+		return 1 if found_city(unit)["ok"] else 0
+	var target := _best_settle_spot(unit)
+	if target == Vector3i.ZERO:
+		return 0
+	var path := approach_path(unit, target)
+	if path.is_empty():
+		return 0
+	move_unit(unit, path)
+	return 1
+
+
+func _best_settle_spot(unit: Unit) -> Vector3i:
+	var best := Vector3i.ZERO
+	var best_score := -1.0
+	for c in tiles.keys():
+		var t: Tile = tiles[c]
+		if not t.is_passable():
+			continue
+		if not _city_spot_valid(c, unit.owner_id, 4):
+			continue
+		var score := float(_yield_value(t)) - float(HexUtil.distance(unit.coord, c)) * 0.25
+		if score > best_score:
+			best_score = score
+			best = c
+	return best
+
+
+func _ai_scout(unit: Unit) -> int:
+	var target := Vector3i.ZERO
+	var best := -1.0
+	var p := player(unit.owner_id)
+	for c in tiles.keys():
+		var t: Tile = tiles[c]
+		if not t.is_passable():
+			continue
+		if unit_at(c) != null or city_at(c) != null:
+			continue
+		var unknown := 0.0
+		if p.visibility(c) != GameData.Vis.VISIBLE:
+			unknown = 3.0
+		var lonely := float(HexUtil.distance(unit.coord, c)) * 0.4
+		var score := unknown + lonely + rng.randf()
+		if score > best:
+			best = score
+			target = c
+	var path := approach_path(unit, target)
+	if path.is_empty():
+		return 0
+	move_unit(unit, path)
+	return 1
+
+
+func _ai_military(unit: Unit) -> int:
+	var pid := unit.owner_id
+	var p := player(pid)
+	var prey: Vector3i = Vector3i.ZERO
+	var best := 999999
+	for u in units:
+		if not u.is_alive() or u.owner_id == pid or not p.is_visible(u.coord):
+			continue
+		var d := HexUtil.distance(unit.coord, u.coord)
+		if d < best:
+			best = d
+			prey = u.coord
+	for c in cities:
+		if not c.is_alive() or c.owner_id == pid or not p.is_visible(c.coord):
+			continue
+		var d := HexUtil.distance(unit.coord, c.coord)
+		if d < best:
+			best = d
+			prey = c.coord
+	if prey != Vector3i.ZERO:
+		if HexUtil.distance(unit.coord, prey) <= 2 and (unit.attack_power() > 0):
+			var res := attack(unit, prey)
+			return 1 if res["ok"] else 0
+		var step := _step_toward(unit, prey)
+		if step != Vector3i.ZERO:
+			move_unit(unit, [step])
+			if unit.attack_power() > 0 and HexUtil.distance(unit.coord, prey) <= 2:
+				attack(unit, prey)
+			return 1
+	# Nothing in sight: press on toward the nearest enemy city we remember.
+	var memory := _nearest_known_city(unit)
+	if memory != Vector3i.ZERO:
+		var march := approach_path(unit, memory)
+		if not march.is_empty():
+			move_unit(unit, march)
+			return 1
+	# Otherwise sweep the fog.
+	var target := Vector3i.ZERO
+	var best_score := -1.0
+	for c in tiles.keys():
+		var t: Tile = tiles[c]
+		if not t.is_passable() or unit_at(c) != null:
+			continue
+		var score := 0.0
+		if p.visibility(c) != GameData.Vis.VISIBLE:
+			score += 4.0
+		score -= float(HexUtil.distance(unit.coord, c)) * 0.15
+		score += rng.randf() * 0.5
+		if score > best_score:
+			best_score = score
+			target = c
+	var path := approach_path(unit, target)
+	if path.is_empty():
+		return 0
+	move_unit(unit, path)
+	return 1
+
+
+## Closest enemy city this empire has ever scouted, or ZERO if it knows none.
+func _nearest_known_city(unit: Unit) -> Vector3i:
+	var p := player(unit.owner_id)
+	var best := Vector3i.ZERO
+	var best_d := 99999999
+	for c in p.known_cities:
+		var city := city_at(c)
+		if city == null or city.owner_id == unit.owner_id:
+			continue
+		var d := HexUtil.distance(unit.coord, c)
+		if d < best_d:
+			best_d = d
+			best = c
+	return best
+
+
+func _step_toward(unit: Unit, target: Vector3i) -> Vector3i:
+	var best := Vector3i.ZERO
+	var best_dist := HexUtil.distance(unit.coord, target)
+	for n in HexUtil.neighbors(unit.coord):
+		if not tiles.has(n) or not tiles[n].is_passable():
+			continue
+		if unit_at(n) != null:
+			continue
+		var d := HexUtil.distance(n, target)
+		if d < best_dist:
+			best_dist = d
+			best = n
+	return best
+
+
+# ------------------------------------------------------------------- misc ----
+
+func _log(text: String) -> void:
+	history.append(text)
+	if history.size() > 200:
+		history.pop_front()
+	log_message.emit(text)
+
+
+func score(player_id: int) -> int:
+	var s := cities_of(player_id).size() * 120
+	for c in cities_of(player_id):
+		s += c.population * 25
+	s += units_of(player_id).size() * 18
+	s += player(player_id).gold
+	return s

@@ -1,0 +1,13 @@
+# Godot 4 import/cache - regenerated on first open
+.godot/
+
+# Exported builds
+export/
+*.pck
+*.zip
+
+# Editor / OS droppings
+.idea/
+.vscode/
+*.swp
+.DS_Store

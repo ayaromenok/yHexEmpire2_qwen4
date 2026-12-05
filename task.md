@@ -1,1 +1,1 @@
-Invert nap pan keys - WASD and cursor
+Add option to save/open map. Use file format *.heb(Hex Empire Binary) for binary and *.hea(Hex Empire ASCII) for ASCII (YAML)

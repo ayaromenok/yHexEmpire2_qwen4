@@ -76,17 +76,36 @@ func _world_at(viewport_pos: Vector2) -> Vector2:
 	return get_viewport().get_canvas_transform().affine_inverse() * viewport_pos
 
 
-func _handle_key(event: InputEventKey) -> void:
-	var pan := Vector2.ZERO
-	match event.keycode:
+## Pan direction, inverted on purpose: a key pushes the map in the direction it
+## names (W slides the map up, A slides it right), so the view ends up moving the
+## other way. `pan` is the amount the *camera* travels, hence the negation.
+const PAN_STEP := 60.0
+const PAN_INVERTED := true
+
+
+func _pan_vector(keycode: Key) -> Vector2:
+	var direction := Vector2.ZERO
+	match keycode:
 		KEY_W, KEY_UP:
-			pan = Vector2(0, -60)
+			direction = Vector2(0, -1)
 		KEY_S, KEY_DOWN:
-			pan = Vector2(0, 60)
+			direction = Vector2(0, 1)
 		KEY_A, KEY_LEFT:
-			pan = Vector2(-60, 0)
+			direction = Vector2(-1, 0)
 		KEY_D, KEY_RIGHT:
-			pan = Vector2(60, 0)
+			direction = Vector2(1, 0)
+		_:
+			pass
+	if direction == Vector2.ZERO:
+		return Vector2.ZERO
+	if PAN_INVERTED:
+		direction = -direction
+	return direction * PAN_STEP
+
+
+func _handle_key(event: InputEventKey) -> void:
+	var pan := _pan_vector(event.keycode)
+	match event.keycode:
 		KEY_SPACE, KEY_ENTER:
 			_end_turn()
 		KEY_F:
@@ -236,7 +255,7 @@ func _build_ui() -> void:
 	research_label = _label(top_v, 15)
 	research_label.add_theme_color_override("font_color", Color(0.6, 0.9, 1.0))
 	var hint := _label(top_v, 13)
-	hint.text = "Click a unit then a hex to move. WASD pan, wheel zoom, F found city, T techs, Space end turn."
+	hint.text = "Click a unit then a hex to move. WASD/arrows push the map, wheel zoom, F found city, T techs, Space end turn."
 	hint.add_theme_color_override("font_color", Color(0.7, 0.75, 0.85))
 
 	var info_panel := PanelContainer.new()

@@ -35,7 +35,7 @@ hyprctl dispatch "hl.dsp.window.move({window='address:' + '$A' + ', x=1370, y=10
 | Left click a hex | Move there, or attack if an enemy is on it |
 | Left click a city | Open its production menu (train with hammers or buy with gold) |
 | Right click / `Esc` | Clear selection |
-| `WASD` / arrows | Pan the camera |
+| `WASD` / arrows | Push the map (inverted pan: `W` slides the map up) |
 | Mouse wheel | Zoom |
 | `F` | Found a city with the selected settler |
 | `Space` | End turn |

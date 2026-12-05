@@ -1,1 +1,1 @@
-implement simple YAML reader/writer and store all game assets(units, tiles, tech tree, etc) in that format
+Invert nap pan keys - WASD and cursor

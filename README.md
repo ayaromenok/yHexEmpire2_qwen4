@@ -38,12 +38,15 @@ hyprctl dispatch "hl.dsp.window.move({window='address:' + '$A' + ', x=1370, y=10
 | `WASD` / arrows | Push the map (inverted pan: `W` slides the map up) |
 | Mouse wheel | Zoom |
 | `F` | Found a city with the selected settler |
-| `Space` | End turn |
+| `Space` / `Enter` / keypad `Enter` | End turn |
 | `Y` / `G` | Toggle yield labels / hex grid |
 | `T` | Open the technology panel and pick research |
 | `Save` / `Open` | Write or read the world as `.heb` (binary) or `.hea` (YAML) |
 | Shift-click, or `P` | Plan a multi-turn route to a hex instead of moving |
 | `N` | Generate a new world |
+
+The keyboard always reaches the map: no HUD control takes focus, so a button
+that was just clicked (Save, say) cannot swallow the next `Space`.
 
 ### The four X's
 
@@ -106,6 +109,7 @@ scripts/main.gd          the view: canvas drawing, mouse/keyboard input, HUD
 tests/yaml_test.gd       headless test: parser, writer, round trips, assets
 tests/save_test.gd       headless test: .heb/.hea round trips, corrupt files
 tests/plan_test.gd       headless test: multi-turn route planning
+tests/ui_test.gd         headless test: shortcuts and HUD keyboard focus
 tests/smoke.gd           headless test: hex maths, 150-turn games, mechanics
 ```
 
@@ -180,6 +184,7 @@ if loaded["ok"]:
 godot --headless --path . -s res://tests/yaml_test.gd   # reader/writer/assets
 godot --headless --path . -s res://tests/save_test.gd   # save/load round trips
 godot --headless --path . -s res://tests/plan_test.gd   # route planning
+godot --headless --path . -s res://tests/ui_test.gd     # shortcuts, HUD focus
 godot --headless --path . -s res://tests/smoke.gd       # hex maths + gameplay
 ```
 

@@ -113,7 +113,7 @@ func _pan_vector(keycode: Key) -> Vector2:
 func _handle_key(event: InputEventKey) -> void:
 	var pan := _pan_vector(event.keycode)
 	match event.keycode:
-		KEY_SPACE, KEY_ENTER:
+		KEY_SPACE, KEY_ENTER, KEY_KP_ENTER:
 			_end_turn()
 		KEY_F:
 			_found_city()
@@ -383,6 +383,23 @@ func _build_ui() -> void:
 	game.log_message.connect(_message)
 	game.state_changed.connect(_update_hud)
 	_update_hud()
+	_release_hud_focus()
+
+
+## The keyboard drives the map, not the widgets. A HUD button that keeps focus
+## swallows the shortcuts - after a click on Save, Space would open the save
+## dialog again instead of ending the turn - so no control here takes focus.
+func _release_hud_focus(hud: Node = null) -> void:
+	var root := hud if hud != null else hud_layer
+	if root == null:
+		return
+	for child in root.get_children():
+		if child is Button:
+			var button := child as Button
+			button.focus_mode = Control.FOCUS_NONE
+			if button.has_focus():
+				button.release_focus()
+		_release_hud_focus(child)
 
 
 # ------------------------------------------------------------- save/load ----
@@ -419,6 +436,7 @@ func _file_dialog() -> FileDialog:
 	file_dialog.filters = SaveFormat.filters()
 	file_dialog.min_size = Vector2i(760, 520)
 	hud_layer.add_child(file_dialog)
+	_release_hud_focus(file_dialog)
 	file_dialog.file_selected.connect(_on_file_chosen)
 	return file_dialog
 
@@ -432,10 +450,13 @@ func _save_directory() -> String:
 
 
 func _on_file_chosen(path: String) -> void:
+	# The dialog is done with, and nothing may keep the keyboard: otherwise the
+	# next Space would land on a button instead of ending the turn.
+	if file_dialog != null:
+		file_dialog.hide()
 	var target := path
 	if path.get_extension().is_empty():
-		# The dialog hands back a bare name in save mode; the extension is what
-		# picks the container.
+		# Save mode hands back a bare name; the extension picks the container.
 		target = path + "." + SaveFormat.extension_for(_save_mode)
 	var result: Dictionary = _write_save(target) if _save_mode else _read_save(target)
 	# Both helpers already report through _message(); only forward what they left
@@ -598,6 +619,7 @@ func _update_hud() -> void:
 
 	_update_build_buttons()
 	_update_research_box()
+	_release_hud_focus()
 	end_turn_button.disabled = game.finished or game.current_player != 0
 
 
@@ -708,6 +730,7 @@ func _update_research_box() -> void:
 	close.text = "Close"
 	close.pressed.connect(_toggle_research)
 	box.add_child(close)
+	_release_hud_focus(research_box)
 
 
 func _tech_bonus_text(tech_id: String) -> String:

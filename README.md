@@ -42,6 +42,7 @@ hyprctl dispatch "hl.dsp.window.move({window='address:' + '$A' + ', x=1370, y=10
 | `Y` / `G` | Toggle yield labels / hex grid |
 | `T` | Open the technology panel and pick research |
 | `Save` / `Open` | Write or read the world as `.heb` (binary) or `.hea` (YAML) |
+| Shift-click, or `P` | Plan a multi-turn route to a hex instead of moving |
 | `N` | Generate a new world |
 
 ### The four X's
@@ -60,6 +61,25 @@ hyprctl dispatch "hl.dsp.window.move({window='address:' + '$A' + ', x=1370, y=10
 
 A game ends when one empire is the last one standing, or after `Game.MAX_TURNS`
 (150) when the highest score wins.
+
+### Routing over several turns
+
+Click a unit, then **shift-click** (or press `P` for plan mode and click) any hex
+on the map. The game draws the shortest path there across as many turns as it
+takes: one polyline per turn, bright for the turn being played and fading towards
+cyan, a marker and a turn number on every hex the unit will camp on, and the
+total at the destination.
+
+```
+Route: 3 turns, 6 hexes, 6 movement points
+```
+
+`Game.plan_path(unit, goal)` is the search behind it: a movement Dijkstra run once
+per turn, the first turn using whatever movement the unit has left and later turns
+its full allowance, marching towards the goal whenever the goal is out of reach.
+Planning never mutates the game, and the route is recomputed after every move and
+across the turn boundary, so a route planned on turn 7 is still on screen on
+turn 8.
 
 ## Layout
 
@@ -80,11 +100,12 @@ scripts/tile.gd          one hex: terrain, resource, borders, yields
 scripts/unit.gd          unit state (hp, movement points)
 scripts/city.gd          city state (population, food, production)
 scripts/player.gd        empire state (gold, science, techs, fog, scout memory)
-scripts/game.gd          the rules engine: map generation, pathfinding, combat,
+scripts/game.gd          the rules engine: map generation, pathfinding, routing,
                          economy, research, victory, and the rival AI
 scripts/main.gd          the view: canvas drawing, mouse/keyboard input, HUD
 tests/yaml_test.gd       headless test: parser, writer, round trips, assets
 tests/save_test.gd       headless test: .heb/.hea round trips, corrupt files
+tests/plan_test.gd       headless test: multi-turn route planning
 tests/smoke.gd           headless test: hex maths, 150-turn games, mechanics
 ```
 
@@ -158,6 +179,7 @@ if loaded["ok"]:
 ```sh
 godot --headless --path . -s res://tests/yaml_test.gd   # reader/writer/assets
 godot --headless --path . -s res://tests/save_test.gd   # save/load round trips
+godot --headless --path . -s res://tests/plan_test.gd   # route planning
 godot --headless --path . -s res://tests/smoke.gd       # hex maths + gameplay
 ```
 

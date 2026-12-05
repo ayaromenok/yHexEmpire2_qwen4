@@ -9,6 +9,7 @@ signal turn_started(player_id: int)
 signal game_finished(winner_id: int)
 
 const MAP_RADIUS := 11 ## Fallback; the real value comes from assets/game.yaml.
+const PLAN_MAX_TURNS := 48 ## How far ahead the route planner looks.
 const MAX_TURNS := 150 ## Fallback for the points-victory deadline.
 
 var rng := RandomNumberGenerator.new()
@@ -438,10 +439,22 @@ func _reveal(p: Player, center: Vector3i, radius: int) -> void:
 
 ## Dijkstra over passable hexes. Returns {coord: {"cost": int, "from": Vector3i}}.
 func reachable(unit: Unit) -> Dictionary:
+	var map := _reach_map(unit, unit.coord, unit.moves_left)
 	var result := {}
-	var costs := {unit.coord: 0}
-	var parents := {unit.coord: unit.coord}
-	var frontier: Array = [unit.coord]
+	for k in (map["costs"] as Dictionary).keys():
+		if k == unit.coord:
+			continue
+		result[k] = {"cost": (map["costs"] as Dictionary)[k], "from": (map["parents"] as Dictionary)[k]}
+	return result
+
+
+## The movement search itself, factored out so the multi-turn planner can run it
+## for positions and budgets the unit has not reached yet.
+## Returns {"costs": {coord: int}, "parents": {coord: Vector3i}}.
+func _reach_map(unit: Unit, origin: Vector3i, budget: int) -> Dictionary:
+	var costs := {origin: 0}
+	var parents := {origin: origin}
+	var frontier: Array = [origin]
 	while not frontier.is_empty():
 		var next: Array = []
 		for c in frontier:
@@ -453,13 +466,13 @@ func reachable(unit: Unit) -> Dictionary:
 				if not t.is_passable():
 					continue
 				var occ := unit_at(n)
-				if occ != null and occ.owner_id != unit.owner_id:
+				if occ != null and occ != unit and occ.owner_id != unit.owner_id:
 					continue
 				var ct := city_at(n)
-				if ct != null and ct.coord != unit.coord and ct.owner_id != unit.owner_id:
+				if ct != null and ct.coord != origin and ct.owner_id != unit.owner_id:
 					continue
 				var nc := base_cost + t.move_cost()
-				if nc > unit.moves_left:
+				if nc > budget:
 					continue
 				if costs.has(n) and nc >= costs[n]:
 					continue
@@ -467,11 +480,7 @@ func reachable(unit: Unit) -> Dictionary:
 				parents[n] = c
 				next.append(n)
 		frontier = next
-	for k in costs.keys():
-		if k == unit.coord:
-			continue
-		result[k] = {"cost": costs[k], "from": parents[k]}
-	return result
+	return {"costs": costs, "parents": parents}
 
 
 func path_to(unit: Unit, target: Vector3i) -> Array:
@@ -508,6 +517,106 @@ func _trace(unit: Unit, reach: Dictionary, target: Vector3i) -> Array:
 		guard += 1
 		path.append(cur)
 		cur = reach[cur]["from"]
+	path.reverse()
+	return path
+
+
+## Plans a route from where `unit` stands to `goal` over several turns: the
+## hexes it would cross and the turn number each one falls on (turn 1 is the
+## turn being played). Movement points refresh every turn, so the first turn
+## uses whatever the unit has left and later turns use its full allowance.
+##
+## Returns {ok, hexes, turn_of_hex, turns, cost, text}.
+func plan_path(unit: Unit, goal: Vector3i) -> Dictionary:
+	var out := {
+		"ok": false, "hexes": [], "turn_of_hex": {}, "turns": 0, "cost": 0, "text": "",
+	}
+	if not tiles.has(goal):
+		out["text"] = "That hex is off the map."
+		return out
+	if not tiles[goal].is_passable():
+		out["text"] = "%s cannot be entered." % tiles[goal].terrain_name()
+		return out
+	if goal == unit.coord:
+		out["ok"] = true
+		out["turns"] = 0
+		out["text"] = "The unit is already on that hex."
+		return out
+
+	var hexes: Array = [unit.coord]
+	var turn_of := {unit.coord: 0}
+	var cost := 0
+	var origin := unit.coord
+	var budget := maxi(0, unit.moves_left)
+	var holding := 0
+	for _turn in range(PLAN_MAX_TURNS):
+		var map := _reach_map(unit, origin, budget)
+		var costs: Dictionary = map["costs"]
+		# The leg planned here happens on the turn after the one that brought the
+		# unit to `origin`.
+		var turns := _planned_turn(origin, turn_of) + 1
+		if budget <= 0:
+			# Nothing to spend this turn: the unit holds where it is and the plan
+			# starts on the next one.
+			holding += 1
+			if holding > 2:
+				break
+			turn_of[origin] = turns
+			budget = maxi(1, unit.max_moves)
+			continue
+		if costs.has(goal):
+			for step in _trace_map(map, origin, goal):
+				hexes.append(step)
+				turn_of[step] = turns
+			cost += int(costs[goal])
+			out["ok"] = true
+			out["turns"] = turns
+			out["hexes"] = hexes
+			out["turn_of_hex"] = turn_of
+			out["cost"] = cost
+			out["text"] = "%s" % tiles[goal].terrain_name()
+			return out
+		# Out of reach this turn: march to the hex that is closest to the goal.
+		var best := origin
+		var best_distance := HexUtil.distance(origin, goal)
+		for k in costs.keys():
+			var d := HexUtil.distance(k, goal)
+			if d < best_distance:
+				best_distance = d
+				best = k
+		if best == origin:
+			break
+		var chain := _trace_map(map, origin, best)
+		for step in chain:
+			hexes.append(step)
+			turn_of[step] = turns
+		origin = best
+		budget = unit.max_moves
+		cost += int(costs[best])
+	out["hexes"] = hexes
+	out["turn_of_hex"] = turn_of
+	out["turns"] = 0
+	out["cost"] = cost
+	out["text"] = "No route to there within %d turns." % PLAN_MAX_TURNS
+	return out
+
+
+## Turn number the unit will stand on after the leg that ended at `coord`
+## (0 while it is still where it started).
+func _planned_turn(coord: Vector3i, turn_of: Dictionary) -> int:
+	return int(turn_of.get(coord, 0))
+
+
+## Same walk as _trace(), but over a raw {"costs", "parents"} map from _reach_map.
+func _trace_map(map: Dictionary, origin: Vector3i, target: Vector3i) -> Array:
+	var parents: Dictionary = map["parents"]
+	var path: Array = []
+	var cur: Vector3i = target
+	var guard := 0
+	while cur != origin and parents.has(cur) and guard < 4096:
+		guard += 1
+		path.append(cur)
+		cur = parents[cur]
 	path.reverse()
 	return path
 

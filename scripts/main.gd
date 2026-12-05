@@ -10,6 +10,10 @@ var selected_city: City = null
 var selected_tile: Vector3i = Vector3i.ZERO
 var hover_tile: Vector3i = Vector3i.ZERO
 var reach: Dictionary = {}
+var plan_mode := false ## While on, a plain click plans a route instead of moving.
+var plan: Dictionary = {} ## Multi-turn route of `plan_unit` towards `plan_goal`.
+var plan_unit: Unit = null
+var plan_goal: Vector3i = Vector3i.ZERO
 var show_yields := false
 var show_grid := true
 var show_research := false
@@ -38,6 +42,7 @@ func _new_game(seed_value: int) -> void:
 	selected_city = null
 	selected_tile = Vector3i.ZERO
 	reach.clear()
+	_clear_plan()
 	var focus := Vector2.ZERO
 	var owned := game.cities_of(0)
 	if not owned.is_empty():
@@ -57,7 +62,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN and mb.pressed:
 			camera.zoom = (camera.zoom / 1.15).clamp(Vector2(0.45, 0.45), Vector2(2.4, 2.4))
 		elif mb.button_index == MOUSE_BUTTON_LEFT and mb.pressed:
-			_handle_click(_world_at(mb.position))
+			_handle_click(_world_at(mb.position), mb.shift_pressed)
 		elif mb.button_index == MOUSE_BUTTON_LEFT and not mb.pressed:
 			_dragging = false
 		elif mb.button_index == MOUSE_BUTTON_RIGHT and mb.pressed:
@@ -122,18 +127,25 @@ func _handle_key(event: InputEventKey) -> void:
 			_new_game(randi())
 		KEY_T:
 			_toggle_research()
+		KEY_P:
+			_set_plan_mode(not plan_mode)
 	if pan != Vector2.ZERO:
 		camera.position += pan / camera.zoom
 	queue_redraw()
 
 
-func _handle_click(world_pos: Vector2) -> void:
+func _handle_click(world_pos: Vector2, shift := false) -> void:
 	var coord := HexUtil.from_pixel(world_pos)
 	if not game.tiles.has(coord):
 		return
 	selected_tile = coord
 	var unit := game.unit_at(coord)
 	var city := game.city_at(coord)
+	# Shift+click (or plan mode) with a unit selected plans a route over several
+	# turns instead of spending movement now.
+	if (shift or plan_mode) and selected_unit != null and game.units.has(selected_unit):
+		_plan_route(selected_unit, coord)
+		return
 	if selected_unit != null:
 		if unit != null and unit.owner_id == 0:
 			_select_unit(unit)
@@ -175,8 +187,31 @@ func _select_unit(unit: Unit) -> void:
 	selected_unit = unit
 	selected_city = null
 	reach = game.reachable(unit) if unit.owner_id == game.current_player else {}
+	if plan_goal != Vector3i.ZERO and game.tiles.has(plan_goal):
+		_plan_route(unit, plan_goal)
+	else:
+		_clear_plan()
 	_update_hud()
 	queue_redraw()
+
+
+## Plans (and re-plans) the route of `unit` towards `goal`, keeping the
+## shortest path and the number of turns it takes on the screen.
+func _plan_route(unit: Unit, goal: Vector3i) -> void:
+	plan_unit = unit
+	plan_goal = goal
+	plan = game.plan_path(unit, goal)
+	plan["goal"] = goal
+	plan["unit_id"] = unit.id
+	_update_hud()
+	queue_redraw()
+
+
+## Drops the drawn route but remembers the destination, so the plan comes back
+## (recomputed) when the turn rolls over and the unit moves again.
+func _clear_plan() -> void:
+	plan = {}
+	plan_unit = null
 
 
 func _select_city(city: City) -> void:
@@ -191,6 +226,8 @@ func _clear_selection() -> void:
 	selected_unit = null
 	selected_city = null
 	reach.clear()
+	_clear_plan()
+	plan_goal = Vector3i.ZERO
 	_update_hud()
 	queue_redraw()
 
@@ -200,6 +237,10 @@ func _clear_selection() -> void:
 func _end_turn() -> void:
 	if game.finished:
 		return
+	# Remember the planned route: the turn it belongs to is over, but the
+	# destination is not, so it is recomputed for the unit that follows it.
+	var carried_unit := plan_unit
+	var carried_goal := plan_goal
 	_clear_selection()
 	game.end_turn()
 	var guard := 0
@@ -207,6 +248,10 @@ func _end_turn() -> void:
 		guard += 1
 		game.ai_take_turn()
 		game.end_turn()
+	if carried_unit != null and not game.finished and not game.is_ai_turn():
+		plan_goal = carried_goal
+		if game.units.has(carried_unit):
+			_select_unit(carried_unit)
 	_update_hud()
 	queue_redraw()
 
@@ -237,7 +282,9 @@ var action_bar: HBoxContainer = null
 var build_box: VBoxContainer = null
 var research_box: PanelContainer = null
 var research_label: Label = null
+var plan_label: Label = null
 var end_turn_button: Button = null
+var plan_button: Button = null
 var hud_layer: CanvasLayer = null
 
 
@@ -258,8 +305,10 @@ func _build_ui() -> void:
 	message_label.add_theme_color_override("font_color", Color(1.0, 0.9, 0.5))
 	research_label = _label(top_v, 15)
 	research_label.add_theme_color_override("font_color", Color(0.6, 0.9, 1.0))
+	plan_label = _label(top_v, 15)
+	plan_label.add_theme_color_override("font_color", Color(1.0, 0.85, 0.4))
 	var hint := _label(top_v, 13)
-	hint.text = "Click a unit then a hex to move. WASD/arrows push the map, wheel zoom, F found city, T techs, Space end turn. Save/Open keep a .heb or .hea file."
+	hint.text = "Click a unit then a hex to move, shift-click (or P) to plan a route. WASD/arrows push the map, wheel zoom, F found city, T techs, Space end turn. Save/Open keep a .heb or .hea file."
 	hint.add_theme_color_override("font_color", Color(0.7, 0.75, 0.85))
 
 	var info_panel := PanelContainer.new()
@@ -274,7 +323,7 @@ func _build_ui() -> void:
 
 	action_bar = HBoxContainer.new()
 	layer.add_child(action_bar)
-	_anchor(action_bar, Control.PRESET_BOTTOM_LEFT, 1090.0, 46.0)
+	_anchor(action_bar, Control.PRESET_BOTTOM_LEFT, 1200.0, 46.0)
 	end_turn_button = Button.new()
 	end_turn_button.text = "End Turn  [Space]"
 	end_turn_button.pressed.connect(_end_turn)
@@ -305,6 +354,13 @@ func _build_ui() -> void:
 	grid_button.button_pressed = show_grid
 	grid_button.toggled.connect(_on_toggle_grid)
 	action_bar.add_child(grid_button)
+	plan_button = Button.new()
+	plan_button.text = "Plan route  [P]"
+	plan_button.toggle_mode = true
+	plan_button.button_pressed = plan_mode
+	plan_button.tooltip_text = "Click a hex to plan the fastest multi-turn route there."
+	plan_button.toggled.connect(_on_toggle_plan_mode)
+	action_bar.add_child(plan_button)
 	var save_button := Button.new()
 	save_button.text = "Save"
 	save_button.pressed.connect(func(): _open_file_dialog(true))
@@ -464,6 +520,27 @@ func _label(parent: Control, size: int) -> Label:
 	return l
 
 
+## One line describing the planned route, or how to start one.
+func _plan_text() -> String:
+	if selected_unit == null or not game.units.has(selected_unit):
+		return ""
+	if plan.is_empty():
+		return "%s to plan a route (%d movement points this turn)." % [
+			"Click a hex" if plan_mode else "Shift-click or press P then click a hex",
+			selected_unit.moves_left,
+		]
+	if not bool(plan.get("ok", false)):
+		return "Route: %s" % plan.get("text", "unreachable")
+	var turns: int = int(plan.get("turns", 0))
+	if turns == 0:
+		return "Route: %s" % plan.get("text", "")
+	return "Route: %d turn%s, %d hexes, %d movement points" % [
+		turns, "" if turns == 1 else "s",
+		(plan.get("hexes", []) as Array).size() - 1,
+		int(plan.get("cost", 0)),
+	]
+
+
 func _update_hud() -> void:
 	if game == null or not _ui_built:
 		return
@@ -483,6 +560,7 @@ func _update_hud() -> void:
 	if progress["cost"] > 0:
 		tech = "Research: %s (%d/%d)" % [progress["name"], progress["current"], progress["cost"]]
 	research_label.text = tech
+	plan_label.text = _plan_text()
 
 	var lines: Array[String] = []
 	if selected_unit != null:
@@ -578,6 +656,19 @@ func _toggle_research() -> void:
 	if research_box != null:
 		research_box.visible = show_research
 	_update_research_box()
+
+
+func _set_plan_mode(on: bool) -> void:
+	plan_mode = on
+	if plan_button != null:
+		plan_button.button_pressed = on
+	_update_hud()
+
+
+func _on_toggle_plan_mode(on: bool) -> void:
+	plan_mode = on
+	if plan_mode and selected_unit != null and plan_goal == Vector3i.ZERO:
+		_message("Plan mode: click a hex to route %s towards it." % selected_unit.name())
 
 
 func _on_toggle_research_button(on: bool) -> void:
@@ -715,6 +806,9 @@ func _draw() -> void:
 		atk.append(atk[0])
 		draw_polyline(atk, Color(1, 0.35, 0.35, 0.9), 2.5)
 
+	if selected_unit != null and game.units.has(selected_unit) and not plan.is_empty():
+		_draw_plan()
+
 	for city in game.cities:
 		if not city.is_alive() or local.visibility(city.coord) == GameData.Vis.UNSEEN:
 			continue
@@ -724,6 +818,46 @@ func _draw() -> void:
 			continue
 		_draw_unit(unit, local)
 
+
+
+## The planned multi-turn route: one polyline per turn, coloured from bright
+## (this turn) to faint (later turns), with the turn number at the hex the unit
+## will camp on and the total at the destination.
+func _draw_plan() -> void:
+	var hexes: Array = plan.get("hexes", [])
+	if hexes.size() < 2:
+		return
+	var turn_of: Dictionary = plan.get("turn_of_hex", {})
+	var size := HexUtil.HEX_SIZE
+	var total: int = maxi(1, int(plan.get("turns", 1)))
+	var last_turn := 0
+	for i in range(hexes.size() - 1):
+		var step: Vector3i = hexes[i]
+		var next: Vector3i = hexes[i + 1]
+		if not game.tiles.has(step) or not game.tiles.has(next):
+			continue
+		var turn := int(turn_of.get(next, 1))
+		var from_center: Vector2 = game.tiles[step].center()
+		var to_center: Vector2 = game.tiles[next].center()
+		draw_polyline(PackedVector2Array([from_center, to_center]), _plan_color(turn, total), 3.0)
+		if turn != last_turn:
+			# The unit stops here for the night: mark the camp and the turn it is.
+			draw_circle(to_center, 5.0, _plan_color(turn, total))
+			_draw_centered(to_center + Vector2(0, -14.0), str(turn), 12, Color(1, 1, 1, 0.9))
+			last_turn = turn
+	var goal: Vector3i = hexes[hexes.size() - 1]
+	if game.tiles.has(goal):
+		var goal_center: Vector2 = game.tiles[goal].center()
+		draw_arc(goal_center, size * 0.34, 0, TAU, 28, Color(1, 0.9, 0.3), 3.0)
+		var turns: int = int(plan.get("turns", 0))
+		var caption := "%d turn%s" % [turns, "" if turns == 1 else "s"] if turns > 0 else str(plan.get("text", ""))
+		_draw_centered(goal_center + Vector2(0, -size * 0.62), caption, 14, Color(1, 0.95, 0.6))
+
+
+## Turn 1 is the turn being played, so it is the brightest; later turns fade.
+func _plan_color(turn: int, total: int) -> Color:
+	var frac := clampf(float(turn - 1) / float(maxi(1, total)), 0.0, 1.0)
+	return Color(1.0, 0.92, 0.35).lerp(Color(0.35, 0.85, 1.0), frac)
 
 
 func _draw_city(city: City, local: Player) -> void:

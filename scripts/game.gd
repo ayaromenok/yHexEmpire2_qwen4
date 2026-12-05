@@ -12,6 +12,7 @@ const MAP_RADIUS := 11 ## Fallback; the real value comes from assets/game.yaml.
 const MAX_TURNS := 150 ## Fallback for the points-victory deadline.
 
 var rng := RandomNumberGenerator.new()
+var map_radius := 0 ## Radius of the generated world, kept for save files.
 var tiles: Dictionary = {} ## Vector3i -> Tile
 var units: Array = []
 var cities: Array = []
@@ -41,6 +42,7 @@ func new_game(player_count := 2, seed_value := -1, radius := 0) -> void:
 	winner_id = -1
 	_next_id = 1
 	rng.seed = seed_value if seed_value >= 0 else Time.get_ticks_usec()
+	map_radius = radius
 	_generate_map(radius)
 	for i in player_count:
 		var p := Player.new()
@@ -210,6 +212,201 @@ func current_player_name() -> String:
 func is_ai_turn() -> bool:
 	var p := player(current_player)
 	return p != null and p.is_ai and not finished
+
+
+# -------------------------------------------------------- save and load ----
+
+## The whole world as plain data - ints, Strings, Dictionaries and Arrays only.
+## SaveFormat turns this tree into .heb (binary) or .hea (YAML), and anything
+## else that wants to store, diff or inspect a game can use it too.
+##
+## Hexes are written as their three cube components `[q, r, s]`; per-empire fog
+## is a mapping from the "q,r,s" key to the visibility level.
+func snapshot() -> Dictionary:
+	var tile_list: Array = []
+	for coord in tiles.keys():
+		var t: Tile = tiles[coord]
+		tile_list.append({
+			"coord": [coord.x, coord.y, coord.z],
+			"terrain": t.terrain,
+			"resource": t.resource,
+			"owner": t.owner_id,
+		})
+
+	var unit_list: Array = []
+	for u in units:
+		unit_list.append({
+			"id": u.id,
+			"type": u.type,
+			"owner": u.owner_id,
+			"coord": [u.coord.x, u.coord.y, u.coord.z],
+			"hp": u.hp,
+			"max_hp": u.max_hp,
+			"moves_left": u.moves_left,
+			"max_moves": u.max_moves,
+			"acted": u.acted,
+		})
+
+	var city_list: Array = []
+	for c in cities:
+		city_list.append({
+			"id": c.id,
+			"name": c.city_name,
+			"owner": c.owner_id,
+			"coord": [c.coord.x, c.coord.y, c.coord.z],
+			"hp": c.hp,
+			"max_hp": c.max_hp,
+			"population": c.population,
+			"food": c.food,
+			"production": c.production,
+			"building": c.building,
+			"founded_turn": c.founded_turn,
+		})
+
+	var player_list: Array = []
+	for p in players:
+		var fog: Dictionary = {}
+		for coord in p.fog.keys():
+			fog[HexUtil.hash_key(coord)] = p.fog[coord]
+		var known: Array = []
+		for coord in p.known_cities:
+			known.append([coord.x, coord.y, coord.z])
+		player_list.append({
+			"id": p.id,
+			"name": p.display_name,
+			"ai": p.is_ai,
+			"eliminated": p.eliminated,
+			"gold": p.gold,
+			"science": p.science,
+			"current_tech": p.current_tech,
+			"researched": p.researched.duplicate(),
+			"known_cities": known,
+			"fog": fog,
+		})
+
+	return {
+		"format": {"game": "yHexEmpire_Qwen4", "version": SaveFormat.SAVE_VERSION},
+		"state": {
+			"turn": turn,
+			"radius": map_radius,
+			"seed": rng.seed,
+			"current_player": current_player,
+			"finished": finished,
+			"winner": winner_id,
+			"next_id": _next_id,
+		},
+		"players": player_list,
+		"tiles": tile_list,
+		"units": unit_list,
+		"cities": city_list,
+		"history": history.duplicate(),
+	}
+
+
+## Rebuilds the world from a snapshot. Returns {ok, text}; a rejected snapshot
+## leaves the game untouched, so a corrupt file cannot wipe a running game.
+func restore(snapshot: Dictionary) -> Dictionary:
+	var check := SaveFormat.validate(snapshot)
+	if not bool(check["ok"]):
+		return {"ok": false, "text": check["error"]}
+	var state: Dictionary = snapshot.get("state", {})
+
+	tiles.clear()
+	units.clear()
+	cities.clear()
+	players.clear()
+	history.clear()
+
+	for entry in snapshot["tiles"]:
+		var td: Dictionary = entry
+		var c := _coord_of(td.get("coord"))
+		var t := Tile.new()
+		t.coord = c
+		t.terrain = str(td.get("terrain", "grass"))
+		t.resource = str(td.get("resource", ""))
+		tiles[c] = t
+
+	for entry in snapshot["units"]:
+		var ud: Dictionary = entry
+		var u := Unit.new()
+		u.id = SaveFormat.as_int(ud.get("id"), 0)
+		u.type = str(ud.get("type", "warrior"))
+		u.owner_id = SaveFormat.as_int(ud.get("owner"), 0)
+		u.coord = _coord_of(ud.get("coord"))
+		u.max_hp = maxi(1, SaveFormat.as_int(ud.get("max_hp"), 50))
+		u.hp = clampi(SaveFormat.as_int(ud.get("hp"), u.max_hp), 0, u.max_hp)
+		u.max_moves = maxi(1, SaveFormat.as_int(ud.get("max_moves"), 2))
+		u.moves_left = clampi(SaveFormat.as_int(ud.get("moves_left"), u.max_moves), 0, u.max_moves)
+		u.acted = bool(ud.get("acted", false))
+		units.append(u)
+
+	for entry in snapshot["cities"]:
+		var cd: Dictionary = entry
+		var city := City.new()
+		city.id = SaveFormat.as_int(cd.get("id"), 0)
+		city.city_name = str(cd.get("name", "City"))
+		city.owner_id = SaveFormat.as_int(cd.get("owner"), 0)
+		city.coord = _coord_of(cd.get("coord"))
+		city.max_hp = maxi(1, SaveFormat.as_int(cd.get("max_hp"), 120))
+		city.hp = clampi(SaveFormat.as_int(cd.get("hp"), city.max_hp), 0, city.max_hp)
+		city.population = maxi(1, SaveFormat.as_int(cd.get("population"), 1))
+		city.food = maxi(0, SaveFormat.as_int(cd.get("food"), 0))
+		city.production = maxi(0, SaveFormat.as_int(cd.get("production"), 0))
+		city.building = str(cd.get("building", ""))
+		city.founded_turn = SaveFormat.as_int(cd.get("founded_turn"), 1)
+		cities.append(city)
+
+	for entry in snapshot["players"]:
+		var pd: Dictionary = entry
+		var p := Player.new()
+		p.id = SaveFormat.as_int(pd.get("id"), players.size())
+		p.display_name = str(pd.get("name", "Empire %d" % p.id))
+		p.is_ai = bool(pd.get("ai", false))
+		p.eliminated = bool(pd.get("eliminated", false))
+		p.gold = maxi(0, SaveFormat.as_int(pd.get("gold"), 0))
+		p.science = maxi(0, SaveFormat.as_int(pd.get("science"), 0))
+		p.current_tech = str(pd.get("current_tech", ""))
+		for tech in pd.get("researched", []):
+			p.researched.append(str(tech))
+		for entry_known in pd.get("known_cities", []):
+			p.known_cities.append(_coord_of(entry_known))
+		var fog: Dictionary = pd.get("fog", {})
+		for key in fog.keys():
+			p.set_visibility(_parse_key(str(key)), SaveFormat.as_int(fog[key], 0))
+		players.append(p)
+
+	# Players are indexed by id, so make the array match the ids it holds.
+	players.sort_custom(func(a: Player, b: Player) -> bool: return a.id < b.id)
+
+	turn = maxi(1, SaveFormat.as_int(state.get("turn"), 1))
+	map_radius = SaveFormat.as_int(state.get("radius"), map_radius)
+	var seed_value := SaveFormat.as_int(state.get("seed"), 0)
+	rng.seed = seed_value
+	current_player = clampi(SaveFormat.as_int(state.get("current_player"), 0), 0, maxi(0, players.size() - 1))
+	finished = bool(state.get("finished", false))
+	winner_id = SaveFormat.as_int(state.get("winner"), -1)
+	_next_id = maxi(1, SaveFormat.as_int(state.get("next_id"), _next_id))
+	for line in snapshot.get("history", []):
+		history.append(str(line))
+
+	_recompute_borders()
+	return {"ok": true, "text": "Loaded turn %d." % turn}
+
+
+## Snapshot coords are [q, r, s]; accept a Vector3i too so callers can build
+## snapshots by hand.
+func _coord_of(value: Variant) -> Vector3i:
+	if value is Vector3i:
+		return value
+	var list: Array = value if value is Array else [0, 0, 0]
+	var q := SaveFormat.as_int(list[0] if list.size() > 0 else 0, 0)
+	var r := SaveFormat.as_int(list[1] if list.size() > 1 else 0, 0)
+	var s := SaveFormat.as_int(list[2] if list.size() > 2 else 0, 0)
+	return Vector3i(q, r, s) if s == -q - r else HexUtil.make(q, r)
+
+
+func _parse_key(key: String) -> Vector3i:
+	return HexUtil.parse_key(key)
 
 
 # ------------------------------------------------------------ fog of war ----

@@ -13,6 +13,8 @@ var reach: Dictionary = {}
 var show_yields := false
 var show_grid := true
 var show_research := false
+var file_dialog: FileDialog = null
+var _save_mode := true ## True while the dialog is in "save" mode.
 var _dragging := false
 var _last_mouse := Vector2.ZERO
 var _ui_built := false
@@ -236,12 +238,14 @@ var build_box: VBoxContainer = null
 var research_box: PanelContainer = null
 var research_label: Label = null
 var end_turn_button: Button = null
+var hud_layer: CanvasLayer = null
 
 
 func _build_ui() -> void:
-	var layer := CanvasLayer.new()
-	layer.name = "HUD"
-	add_child(layer)
+	hud_layer = CanvasLayer.new()
+	hud_layer.name = "HUD"
+	add_child(hud_layer)
+	var layer := hud_layer
 
 	top_panel = PanelContainer.new()
 	layer.add_child(top_panel)
@@ -255,7 +259,7 @@ func _build_ui() -> void:
 	research_label = _label(top_v, 15)
 	research_label.add_theme_color_override("font_color", Color(0.6, 0.9, 1.0))
 	var hint := _label(top_v, 13)
-	hint.text = "Click a unit then a hex to move. WASD/arrows push the map, wheel zoom, F found city, T techs, Space end turn."
+	hint.text = "Click a unit then a hex to move. WASD/arrows push the map, wheel zoom, F found city, T techs, Space end turn. Save/Open keep a .heb or .hea file."
 	hint.add_theme_color_override("font_color", Color(0.7, 0.75, 0.85))
 
 	var info_panel := PanelContainer.new()
@@ -270,7 +274,7 @@ func _build_ui() -> void:
 
 	action_bar = HBoxContainer.new()
 	layer.add_child(action_bar)
-	_anchor(action_bar, Control.PRESET_BOTTOM_LEFT, 780.0, 46.0)
+	_anchor(action_bar, Control.PRESET_BOTTOM_LEFT, 1090.0, 46.0)
 	end_turn_button = Button.new()
 	end_turn_button.text = "End Turn  [Space]"
 	end_turn_button.pressed.connect(_end_turn)
@@ -301,6 +305,14 @@ func _build_ui() -> void:
 	grid_button.button_pressed = show_grid
 	grid_button.toggled.connect(_on_toggle_grid)
 	action_bar.add_child(grid_button)
+	var save_button := Button.new()
+	save_button.text = "Save"
+	save_button.pressed.connect(func(): _open_file_dialog(true))
+	action_bar.add_child(save_button)
+	var load_button := Button.new()
+	load_button.text = "Open"
+	load_button.pressed.connect(func(): _open_file_dialog(false))
+	action_bar.add_child(load_button)
 
 	build_box = VBoxContainer.new()
 	layer.add_child(build_box)
@@ -315,6 +327,107 @@ func _build_ui() -> void:
 	game.log_message.connect(_message)
 	game.state_changed.connect(_update_hud)
 	_update_hud()
+
+
+# ------------------------------------------------------------- save/load ----
+
+const SAVE_DIR := "saves"
+
+
+## Saves or loads through the same dialog. Binary is .heb, ASCII is .hea; the
+## extension decides which codec SaveFormat uses.
+func _open_file_dialog(for_save: bool) -> void:
+	if game == null:
+		return
+	var dialog := _file_dialog()
+	_save_mode = for_save
+	dialog.file_mode = FileDialog.FILE_MODE_SAVE_FILE if for_save else FileDialog.FILE_MODE_OPEN_FILE
+	dialog.title = "Save world" if for_save else "Open world"
+	dialog.current_dir = _save_directory()
+	dialog.invalidate()
+	if for_save:
+		dialog.current_file = "turn_%d.heb" % game.turn
+	dialog.popup_centered(Vector2i(940, 620))
+
+
+## The runtime file dialog (EditorFileDialog is editor-only, so it cannot be
+## used from a shipped game).
+func _file_dialog() -> FileDialog:
+	if file_dialog != null:
+		return file_dialog
+	file_dialog = FileDialog.new()
+	# Rooted at user:// so a shipped game stays inside its own data folder;
+	# ACCESS_FILESYSTEM silently refuses user:// paths.
+	file_dialog.access = FileDialog.ACCESS_USERDATA
+	file_dialog.display_mode = FileDialog.DISPLAY_LIST
+	file_dialog.filters = SaveFormat.filters()
+	file_dialog.min_size = Vector2i(760, 520)
+	hud_layer.add_child(file_dialog)
+	file_dialog.file_selected.connect(_on_file_chosen)
+	return file_dialog
+
+
+## user://saves, created on first use.
+func _save_directory() -> String:
+	var dir := DirAccess.open("user://")
+	if dir != null and not dir.dir_exists(SAVE_DIR):
+		dir.make_dir_recursive(SAVE_DIR)
+	return "user://" + SAVE_DIR
+
+
+func _on_file_chosen(path: String) -> void:
+	var target := path
+	if path.get_extension().is_empty():
+		# The dialog hands back a bare name in save mode; the extension is what
+		# picks the container.
+		target = path + "." + SaveFormat.extension_for(_save_mode)
+	var result: Dictionary = _write_save(target) if _save_mode else _read_save(target)
+	# Both helpers already report through _message(); only forward what they left
+	# for the caller (a codec error, say).
+	var extra := str(result.get("text", ""))
+	if extra != "":
+		_message(extra)
+
+
+func _write_save(path: String) -> Dictionary:
+	var result: Dictionary = SaveFormat.save(game.snapshot(), path)
+	if bool(result["ok"]):
+		_message("%s written (%s)." % [path.get_file(), _format_name(path)])
+		_update_hud()
+	return result
+
+
+func _read_save(path: String) -> Dictionary:
+	var result: Dictionary = SaveFormat.load_game(path)
+	if not bool(result["ok"]):
+		_message("Could not open %s: %s" % [path.get_file(), result["text"]])
+		return result
+	var restored: Dictionary = game.restore(result["snapshot"])
+	if not bool(restored["ok"]):
+		_message("Could not load %s: %s" % [path.get_file(), restored["text"]])
+		return {"ok": false, "text": restored["text"]}
+	_after_load()
+	_message("%s loaded (%s)." % [path.get_file(), _format_name(path)])
+	return {"ok": true, "text": str(result["text"])}
+
+
+## Re-points the view at the restored world: no stale selection, camera on the
+## capital, HUD and production panel refreshed.
+func _after_load() -> void:
+	selected_unit = null
+	selected_city = null
+	selected_tile = Vector3i.ZERO
+	reach.clear()
+	var owned := game.cities_of(0)
+	if not owned.is_empty():
+		selected_tile = owned[0].coord
+		camera.position = owned[0].center()
+	_update_hud()
+	queue_redraw()
+
+
+static func _format_name(path: String) -> String:
+	return "Hex Empire Binary" if SaveFormat.is_binary_path(path) else "Hex Empire ASCII"
 
 
 ## Pins a control to a screen corner with explicit offsets, so the HUD keeps its

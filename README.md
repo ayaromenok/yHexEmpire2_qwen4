@@ -41,6 +41,7 @@ hyprctl dispatch "hl.dsp.window.move({window='address:' + '$A' + ', x=1370, y=10
 | `Space` | End turn |
 | `Y` / `G` | Toggle yield labels / hex grid |
 | `T` | Open the technology panel and pick research |
+| `Save` / `Open` | Write or read the world as `.heb` (binary) or `.hea` (YAML) |
 | `N` | Generate a new world |
 
 ### The four X's
@@ -71,6 +72,7 @@ assets/units.yaml        unit roster, stats and technology prerequisites
 assets/techs.yaml        technology tree: costs, prerequisites, unlocks, bonuses
 assets/game.yaml         global rules, colours, city names, build order
 scripts/yaml.gd          the YAML reader/writer (see below)
+scripts/save_format.gd   saved games: .heb binary and .hea ASCII containers
 scripts/hex_util.gd      cube-coordinate maths: neighbours, distance, rounding,
                          pixel conversion, area/ring queries
 scripts/game_data.gd     loads and validates the YAML assets, typed accessors
@@ -82,6 +84,7 @@ scripts/game.gd          the rules engine: map generation, pathfinding, combat,
                          economy, research, victory, and the rival AI
 scripts/main.gd          the view: canvas drawing, mouse/keyboard input, HUD
 tests/yaml_test.gd       headless test: parser, writer, round trips, assets
+tests/save_test.gd       headless test: .heb/.hea round trips, corrupt files
 tests/smoke.gd           headless test: hex maths, 150-turn games, mechanics
 ```
 
@@ -113,16 +116,59 @@ Assets are loaded once, lazily, by `GameData.ensure_loaded()` and validated:
 unknown terrain references, missing keys, and prerequisites that point at
 nonexistent units or technologies are reported on load.
 
+## Saving and loading
+
+`Save/Open` in the action bar writes or reads a whole world through a file
+dialog rooted at `user://saves` (`~/.local/share/godot/app_userdata/
+yHexEmpire_Qwen4/saves` on Linux). Two containers, one tree:
+
+| | `.heb` | `.hea` |
+|---|---|---|
+| name | Hex Empire Binary | Hex Empire ASCII |
+| encoding | compact typed fields, little-endian | the same tree as YAML |
+| a 397-hex world | ~16 KB | ~38 KB |
+| good for | loading, shipping | diffing, review, hand edits |
+
+Both are produced from `Game.snapshot()`, a plain Dictionary of ints, Strings,
+Dictionaries and Arrays, and `Game.restore()` takes that tree back. Because the
+ASCII container is YAML, a `.hea` save can be opened in an editor and edited -
+change a city's gold, move a unit, rename an empire - and loaded again.
+
+`scripts/save_format.gd` owns the codecs and the file layout. The binary format
+starts with the magic `HEB` and a version byte, then the state block (turn, map
+radius, seed, current player, winner, next id), followed by players, tiles,
+units, cities and the log. Integers are little-endian, strings are a u32 length
+plus UTF-8, and hexes are written as their three cube components so a save reads
+the same on any machine.
+
+Failures are reported, not fatal: a missing file, a wrong extension, a bad magic
+number, an unknown version, a truncated file or YAML that is not a save all come
+back as `{ok: false, text: "..."}`, and `Game.restore()` rejects a snapshot it
+cannot use before touching the running game.
+
+```gdscript
+SaveFormat.save(game.snapshot(), "user://saves/turn_12.heb")   # or .hea
+var loaded := SaveFormat.load_game("user://saves/turn_12.hea")
+if loaded["ok"]:
+	game.restore(loaded["snapshot"])
+```
+
 `Game` is pure logic with no nodes, so everything runs headless:
 
 ```sh
 godot --headless --path . -s res://tests/yaml_test.gd   # reader/writer/assets
+godot --headless --path . -s res://tests/save_test.gd   # save/load round trips
 godot --headless --path . -s res://tests/smoke.gd       # hex maths + gameplay
 ```
 
 `yaml_test.gd` covers the parser against a fixture with every construct it
 claims to support, writer round trips, quoting edge cases, malformed input, the
 shipped asset files, and the exporter.
+
+`save_test.gd` round-trips a lived-in world through both containers, checks that
+a restored game keeps playing (turn counter, fog, production, AI), and feeds it
+truncated files, a wrong magic number, an unknown version, an unknown extension
+and unrelated YAML.
 
 `smoke.gd` plays four full games against the AI and checks the invariants the
 renderer relies on (units never stand on water or stack, cube coordinates always

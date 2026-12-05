@@ -1,1 +1,1 @@
-Create simple 4X (eXplore, eXpand, eXploit, and eXterminate) turn-based strategic game similar to Civilization. Name it yHexEmpire_Qwen4. Use Godot/GodotScript + MPC for implementation. Use hexagonal tiles and cube coordinate system. Run test game on second monitor (DP-4) via Wyaland/Hyprland.
+implement simple YAML reader/writer and store all game assets(units, tiles, tech tree, etc) in that format

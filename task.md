@@ -1,1 +1,1 @@
-Create possibility to multi-turn for units. Select desired tile by mouse. Show a shortest path to this tile (by multi-line) and number of turns which required for unit to rich this tile
+Add Enter in Numeric keyboard as second shortcut to finish a turn. Fix a finish turn button/shotcut after save game (it's open save dialog instead of next turn)

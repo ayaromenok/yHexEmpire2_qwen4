@@ -1,1 +1,1 @@
-Add option to save/open map. Use file format *.heb(Hex Empire Binary) for binary and *.hea(Hex Empire ASCII) for ASCII (YAML)
+Create possibility to multi-turn for units. Select desired tile by mouse. Show a shortest path to this tile (by multi-line) and number of turns which required for unit to rich this tile
